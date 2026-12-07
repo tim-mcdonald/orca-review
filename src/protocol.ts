@@ -39,7 +39,33 @@ export type Finding = {
   status: FindingStatus
   /** What the reviewer said when it re-checked this finding. */
   note?: string
+  /** Who raised it when not the reviewer: the person in the review tab, or a thread on the pull request. */
+  source?: 'you' | 'pr'
+  /** For a thread on the pull request: who wrote it, and its link. */
+  author?: string
+  url?: string
+  /** Sent to the pull request in a review: never sent a second time. */
+  posted?: boolean
 }
+
+/** The workspace's GitHub pull request or GitLab merge request, as last read. */
+export type PullRequest = {
+  number: number
+  title: string
+  url: string
+  state: 'open' | 'draft' | 'merged' | 'closed'
+  author: string
+  /** The branch it merges into. */
+  base: string
+  headSha: string
+  decision: 'approved' | 'changes_requested' | 'review_required' | ''
+  checks: { passing: number; failing: number; pending: number }
+  /** The signed-in GitHub user wrote it: GitHub takes only a comment review from them. */
+  mine: boolean
+  /** A GitLab merge request: its other two diff refs (the third is `headSha`), which a comment on a line names. */
+  gitlab?: { base: string; start: string }
+}
+export type ReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
 
 export type Review = {
   schema: typeof SCHEMA
@@ -50,6 +76,9 @@ export type Review = {
   headSha: string
   /** Uncommitted changes were part of the diff. */
   dirty: boolean
+  /** The workspace's HEAD when last looked at: not `headSha` once commits landed after the review. */
+  headNow?: string
+  pr?: PullRequest
   state: 'reviewing' | 'ready' | 'error'
   error?: string
   startedAt: number
@@ -70,7 +99,7 @@ export type Review = {
 /** What the sidebar panel shows for the focused workspace. */
 export type PanelState = {
   workspace: { id: string; name: string } | null
-  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings'> & {
+  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr'> & {
     phase: Phase
   } | null
 }
@@ -92,8 +121,22 @@ declare module 'orca' {
       input: { workspaceId: string; id: string; status: 'open' | 'dismissed' }
       output: { ok: boolean }
     }
-    /** Opens a changed file in Orca's own editor. */
-    'review.openFile': { input: { workspaceId: string; path: string }; output: { ok: boolean } }
+    /** Opens a changed file in Orca's own editor, at `line` when given. */
+    'review.openFile': { input: { workspaceId: string; path: string; line?: number }; output: { ok: boolean } }
+    /** Reads the pull request and HEAD again: state, checks, new commits, unresolved threads. */
+    'review.refresh': { input: { workspaceId: string }; output: { ok: boolean } }
+    /** Adds the person's own comment on a line the diff shows. */
+    'review.comment': {
+      input: { workspaceId: string; hunkId: string; line: number; text: string }
+      output: { id: string }
+    }
+    /** Submits a review to the pull or merge request with the findings named, on their lines when they match what was pushed. */
+    'review.submit': {
+      input: { workspaceId: string; event: ReviewEvent; body: string; ids: string[] }
+      output: { url: string; inline: number }
+    }
+    /** Shows or hides Orca's own Checks panel. */
+    'review.checks': { output: { ok: boolean } }
     'review.state': { output: PanelState }
   }
   interface PluginPanelEvents {

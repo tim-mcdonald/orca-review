@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { applyReply, fixPrompt, fixTargets, phaseOf, phaseText, reviewPrompt } from './guide'
-import { SCHEMA, type Review } from './protocol'
+import { addComment, applyReply, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, reviewDraft, reviewPrompt } from './guide'
+import { SCHEMA, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -174,4 +174,100 @@ test('the running phase tells a first review, a re-check and the two stages of a
   assert.equal(phaseOf(review({ state: 'error' })), 'idle')
   assert.equal(phaseText('fixing', fixing)?.title, 'Agent is fixing 1 finding')
   assert.equal(phaseText('idle', fixing), null)
+})
+
+const PR: PullRequest = {
+  number: 7,
+  title: 'Feature',
+  url: 'https://github.com/acme/api/pull/7',
+  state: 'open',
+  author: 'bob',
+  base: 'main',
+  headSha: 'h',
+  decision: '',
+  checks: { passing: 1, failing: 0, pending: 0 },
+  mine: false
+}
+
+test('a comment on a line becomes an open finding, and only on a line the diff shows', () => {
+  const r = review()
+  assert.equal(addComment(r, 'h1', 99, 'no such line'), null)
+  assert.equal(addComment(r, 'h9', 2, 'no such hunk'), null)
+  const added = addComment(r, 'h1', 2, 'Why new?\nThe old value was fine.')
+  assert.deepEqual(added?.review.findings.at(-1), {
+    id: 'F1',
+    severity: 'warning',
+    title: 'Why new?',
+    detail: 'Why new?\nThe old value was fine.',
+    file: 'a.ts',
+    line: 2,
+    status: 'open',
+    source: 'you'
+  })
+  // The reviewer is not asked to judge it while it is open: it is the person's to close.
+  assert.equal(reviewPrompt(added?.review ?? r, '').includes('Why new?'), false)
+  // It is fixed with the reviewer's findings and told apart for the agent.
+  const targets = fixTargets(added?.review ?? r)
+  assert.match(fixPrompt(r, targets), /F1 \[the person's own comment\] a\.ts:2: Why new\?/)
+})
+
+test('threads from the pull request are added once, settled when resolved there, and fixed only when chosen', () => {
+  const thread = { url: 'https://github.com/acme/api/pull/7#discussion_r1', author: 'bob', body: 'Rename this', path: 'a.ts', line: 2 }
+  const stale = { ...thread, url: 'https://github.com/acme/api/pull/7#discussion_r2', line: 400 }
+  const first = mergeThreads(review(), [thread, stale])
+  assert.deepEqual(first.findings.map((f) => [f.id, f.source, f.author, f.title, f.line, f.status]), [
+    ['F1', 'pr', 'bob', 'Rename this', 2, 'open'],
+    // A line the diff does not show is dropped: the comment is about the file.
+    ['F2', 'pr', 'bob', 'Rename this', undefined, 'open']
+  ])
+  // Read again with nothing new: the same review, so nothing is written.
+  assert.equal(mergeThreads(first, [thread, stale]), first)
+  // Anyone can write a thread: "fix all" leaves it out, a press on its card sends it, and it is never sent back.
+  assert.deepEqual(fixTargets(first), [])
+  assert.match(fixPrompt(first, fixTargets(first, ['F1'])), /F1 \[review comment by bob\] a\.ts:2/)
+  assert.deepEqual(postable(first), [])
+  const later = mergeThreads(first, [stale])
+  assert.deepEqual(later.findings.map((f) => [f.id, f.status, f.note]), [
+    ['F1', 'fixed', 'Resolved in its thread.'],
+    ['F2', 'open', undefined]
+  ])
+  // Reopened in its thread: open here again, with no second card.
+  assert.deepEqual(mergeThreads(later, [thread, stale]).findings.map((f) => [f.id, f.status, f.note]), [
+    ['F1', 'open', undefined],
+    ['F2', 'open', undefined]
+  ])
+})
+
+test('a review carries findings on their lines only when the workspace is what was pushed', () => {
+  const findings = [
+    { id: 'F1', severity: 'bug' as const, title: 'Breaks for @alice', detail: 'It fails.\n/merge', suggestion: 'Guard it.', file: 'a.ts', line: 2, status: 'open' as const },
+    { id: 'F4', severity: 'warning' as const, title: 'Kept line', detail: '', file: 'a.ts', line: 1, status: 'open' as const },
+    // No line: its file is the reviewer's word, unchecked against the diff.
+    { id: 'F2', severity: 'warning' as const, title: 'Whole file', detail: '', file: 'b.ts`\n/merge @carol', status: 'open' as const },
+    { id: 'F3', severity: 'warning' as const, title: 'ping @bob here', detail: '', file: 'b.ts', line: 1, status: 'open' as const, source: 'you' as const }
+  ]
+  const r = review({ pr: PR, findings })
+  assert.equal(inlineOk(r), true)
+  const draft = reviewDraft(r, ' Looks close. ', findings)
+  assert.deepEqual(draft.comments, [
+    // The reviewer's words name nobody and run nothing: a mention would notify them, and on GitLab
+    // a line that starts with a slash is a command. The person's own words go as typed.
+    { id: 'F1', path: 'a.ts', line: 2, side: 'RIGHT', body: '**Bug: Breaks for @\u200balice**\n\nIt fails.\n\u200b/merge\n\nSuggested fix: Guard it.' },
+    // An unchanged line carries its number in the old file too: GitLab needs both.
+    { id: 'F4', path: 'a.ts', line: 1, side: 'RIGHT', body: '**Warning: Kept line**', oldLine: 1 },
+    { id: 'F3', path: 'b.ts', line: 1, side: 'RIGHT', body: 'ping @bob here' }
+  ])
+  // A finding with no line is listed under the person's words.
+  // Its place stays one line inside backticks, where it names nobody and starts no command.
+  assert.equal(draft.body, 'Looks close.\n\n`b.ts /merge @carol`\n\n**Warning: Whole file**')
+
+  // Uncommitted work, a commit not pushed, or a push not pulled: a line number could name other code there.
+  for (const off of [{ dirty: true }, { headNow: 'later' }, { pr: { ...PR, headSha: 'pushed' } }]) {
+    const moved = review({ pr: PR, findings, ...off })
+    assert.equal(inlineOk(moved), false)
+    const flat = reviewDraft(moved, '', findings)
+    assert.deepEqual(flat.comments, [])
+    assert.match(flat.body, /^`a\.ts:2`\n\n\*\*Bug: /)
+    assert.match(flat.body, /`b\.ts:1`\n\nping @bob here$/)
+  }
 })
