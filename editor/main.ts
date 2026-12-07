@@ -1,8 +1,17 @@
 // The review tab. It only draws the review file: every action is a request to the worker, which
 // rewrites the file, and Orca hands the new document back. Text from the review is always set
 // as text, never as HTML: the reviewer's words and the diff are untrusted.
-import { phaseOf, phaseText } from '../src/guide'
-import { SCHEMA, type FileDiff, type Finding, type FindingStatus, type Hunk, type Review } from '../src/protocol'
+import { fixTargets, inlineOk, phaseOf, phaseText, postable } from '../src/guide'
+import {
+  SCHEMA,
+  type FileDiff,
+  type Finding,
+  type FindingStatus,
+  type Hunk,
+  type PullRequest,
+  type Review,
+  type ReviewEvent
+} from '../src/protocol'
 import { icon, type IconName } from './icons'
 import { CSS } from './style'
 
@@ -15,6 +24,10 @@ let asking = ''
 /** What is typed in that box so far: every redraw builds a new input. */
 let question = ''
 let notice = ''
+/** The notice is good news (a review was sent), not a refusal. */
+let good = false
+/** The review being written for the pull request, or null. Kept here: every save redraws the tab. */
+let form: { event: ReviewEvent; body: string; ids: Set<string> } | null = null
 
 /** A child, or what `condition && child` leaves when the condition fails. */
 type Child = Node | false | null | undefined | ''
@@ -43,6 +56,7 @@ function prose(cls: string, text: string): HTMLElement {
 async function act(fn: () => unknown): Promise<void> {
   try {
     notice = ''
+    good = false
     await fn()
   } catch (e) {
     notice = e instanceof Error ? e.message : String(e)
@@ -80,37 +94,43 @@ function elapsed(since: number): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`
 }
 
-/** A question box that launches an agent in the workspace with the context named. */
-function askBox(r: Review, key: string, target: { findingId?: string; hunkId?: string }): HTMLElement {
-  if (asking !== key)
-    return button(
-      'Ask agent',
-      () => {
-        asking = key
-        question = ''
-      },
-      'ghost',
-      'ask'
-    )
+/** The one-line box that is open now (`asking` names it): Enter sends, Escape closes. */
+function inputBox(placeholder: string, label: string, send: (text: string) => unknown): HTMLElement {
   const input = el('input')
   input.type = 'text'
   // shortcut: the caret lands at the end after a redraw, keep the selection too if mid-text edits matter
   input.value = question
   input.addEventListener('input', () => (question = input.value))
-  input.placeholder = 'Ask about this, then press Enter'
-  input.setAttribute('aria-label', 'Question for the agent')
-  const send = () =>
+  input.placeholder = placeholder
+  input.setAttribute('aria-label', label)
+  const go = () =>
     act(async () => {
-      await request('review.ask', { workspaceId: r.workspaceId, question: input.value, ...target })
+      await send(input.value)
       asking = ''
     })
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') void send()
+    if (e.key === 'Enter') void go()
     if (e.key === 'Escape') void act(() => void (asking = ''))
   })
   queueMicrotask(() => input.focus())
-  return el('span', 'ask', '', input, button('Send', send))
+  return el('span', 'ask', '', input, button('Send', go))
 }
+
+const openBox = (key: string) => (): void => {
+  asking = key
+  question = ''
+}
+
+/** A question box that launches an agent in the workspace with the context named. */
+function askBox(r: Review, key: string, target: { findingId?: string; hunkId?: string }): HTMLElement {
+  if (asking !== key) return button('Ask agent', openBox(key), 'ghost', 'ask')
+  return inputBox('Ask about this, then press Enter', 'Question for the agent', (asked) =>
+    request('review.ask', { workspaceId: r.workspaceId, question: asked, ...target })
+  )
+}
+
+/** Needs the click or key press it is called from. */
+const openUrl = (url: string): unknown => orca.shell?.openExternal(url)
 
 const SEVERITY = { bug: 'Bug', warning: 'Warning', info: 'Info' } as const
 
@@ -119,15 +139,16 @@ function findingCard(r: Review, f: Finding, inline = false): HTMLElement {
     request('review.setStatus', { workspaceId: r.workspaceId, id: f.id, status })
   const inDiff = r.files.some((file) => file.path === f.file && file.status !== 'deleted')
   const settled = f.status === 'fixed' || f.status === 'dismissed'
+  const openFile = () => request('review.openFile', { workspaceId: r.workspaceId, path: f.file, ...(f.line ? { line: f.line } : {}) })
   return el(
     'article',
-    `finding ${f.severity} ${f.status}`,
+    `finding ${f.severity} ${f.status} ${f.source ? 'said' : ''}`,
     '',
     el(
       'header',
       '',
       '',
-      icon(f.status === 'fixed' ? 'check' : f.severity),
+      icon(f.status === 'fixed' ? 'check' : f.source ? 'ask' : f.severity),
       el('span', 'title', f.title),
       el('span', 'id', f.id)
     ),
@@ -135,13 +156,12 @@ function findingCard(r: Review, f: Finding, inline = false): HTMLElement {
       'div',
       'place',
       '',
-      el('span', '', SEVERITY[f.severity]),
-      !inline &&
-        (inDiff
-          ? button(where(f), () => request('review.openFile', { workspaceId: r.workspaceId, path: f.file }), 'link')
-          : el('span', '', where(f)))
+      el('span', '', f.source === 'you' ? 'Your comment' : f.source === 'pr' ? `Comment by ${f.author}` : SEVERITY[f.severity]),
+      !inline && (inDiff ? button(where(f), openFile, 'link') : el('span', '', where(f))),
+      f.url && button('on the pull request', () => openUrl(f.url ?? ''), 'link'),
+      f.posted && el('span', '', 'Sent to the pull request')
     ),
-    prose('', f.detail),
+    f.detail && prose('', f.detail),
     f.suggestion && el('div', 'box', '', el('span', 'label', 'Suggested fix'), prose('', f.suggestion)),
     f.note && el('div', 'box', '', el('span', 'label', 'Re-check'), prose('', f.note)),
     el(
@@ -232,17 +252,33 @@ function hunkView(r: Review, h: Hunk, showFile: boolean): HTMLElement {
     let no = o
     if (sign !== '+') o++
     if (sign !== '-') no = n++
+    // A line of the new file takes a comment: its number is the button.
+    const number = el(sign === '-' ? 'span' : 'button', 'no', String(no))
+    const key = `line:${h.id}:${no}`
+    if (number instanceof HTMLButtonElement) {
+      number.type = 'button'
+      number.title = `Comment on line ${no}`
+      number.setAttribute('aria-label', number.title)
+      number.addEventListener('click', () => void act(openBox(key)))
+    }
     rows.append(
       el(
         'div',
         `row ${sign === '+' ? 'add' : sign === '-' ? 'del' : ''}`,
         '',
-        el('span', 'no', String(no)),
+        number,
         el('span', 'sign', sign === ' ' ? '' : sign),
         el('span', 'code', line.slice(1))
       )
     )
-    for (const f of here) if (sign !== '-' && f.line === no) rows.append(findingCard(r, f, true))
+    if (sign === '-') continue
+    for (const f of here) if (f.line === no) rows.append(findingCard(r, f, true))
+    if (asking === key)
+      rows.append(
+        el('div', 'line-box', '', inputBox('Comment on this line, then press Enter', `Comment on line ${no}`, (text) =>
+          request('review.comment', { workspaceId: r.workspaceId, hunkId: h.id, line: no, text })
+        ))
+      )
   }
   return el(
     'div',
@@ -254,7 +290,7 @@ function hunkView(r: Review, h: Hunk, showFile: boolean): HTMLElement {
       '',
       showFile && icon('file'),
       showFile
-        ? button(h.file, () => request('review.openFile', { workspaceId: r.workspaceId, path: h.file }), 'link')
+        ? button(h.file, () => request('review.openFile', { workspaceId: r.workspaceId, path: h.file, line: h.newStart }), 'link')
         : el('span', '', `Line ${h.newStart}`),
       askBox(r, `hunk:${h.id}`, { hunkId: h.id })
     ),
@@ -325,9 +361,107 @@ function activityView(r: Review): HTMLElement | null {
   return banner
 }
 
+const PR_STATE = { open: ['success', 'Open'], draft: ['', 'Draft'], merged: ['', 'Merged'], closed: ['danger', 'Closed'] } as const
+const DECISION = { approved: ['fixed', 'Approved'], changes_requested: ['bug', 'Changes requested'], review_required: ['', 'Review required'] } as const
+const reviewable = (pr: PullRequest | undefined): pr is PullRequest => pr?.state === 'open' || pr?.state === 'draft'
+
+/** The pull request, as Orca's own pull request tab and Checks panel show it in full. */
+function prView(r: Review, pr: PullRequest): HTMLElement {
+  const { passing, failing, pending } = pr.checks
+  const total = passing + failing + pending
+  const checks = button(
+    failing > 0 ? `${failing} of ${plural(total, 'check')} failing` : pending > 0 ? `${plural(pending, 'check')} running` : `${plural(total, 'check')} passed`,
+    () => request('review.checks'),
+    'ghost'
+  )
+  checks.title = "Show or hide Orca's Checks panel"
+  const refresh = button('Refresh', () => request('review.refresh', { workspaceId: r.workspaceId }), 'ghost', 'refresh')
+  refresh.title = 'Read the pull request again (n)'
+  return el(
+    'div',
+    'pr',
+    '',
+    icon('pr', 'muted'),
+    button(`#${pr.number} ${pr.title}`, () => openUrl(pr.url), 'link plain'),
+    el('span', `pill ${PR_STATE[pr.state][0]}`, '', el('span', 'dot'), el('span', '', PR_STATE[pr.state][1])),
+    pr.decision && el('span', `chip ${DECISION[pr.decision][0]}`, DECISION[pr.decision][1]),
+    total > 0 && checks,
+    refresh
+  )
+}
+
+const newForm = (r: Review, event: ReviewEvent): NonNullable<typeof form> => ({
+  event,
+  body: '',
+  // Bugs, warnings and the person's own comments go by default; notes are there to tick.
+  ids: new Set(postable(r).filter((f) => f.severity !== 'info').map((f) => f.id))
+})
+
+const EVENTS: readonly (readonly [ReviewEvent, string])[] = [
+  ['COMMENT', 'Comment'],
+  ['APPROVE', 'Approve'],
+  ['REQUEST_CHANGES', 'Request changes']
+]
+
+/** The review to send to the pull request: its kind, the person's words, and the findings to carry. */
+function formView(r: Review, pr: PullRequest, draft: NonNullable<typeof form>): HTMLElement {
+  const submit = () =>
+    act(async () => {
+      const sent = await request('review.submit', { workspaceId: r.workspaceId, event: draft.event, body: draft.body, ids: [...draft.ids] })
+      form = null
+      notice = sent.inline > 0 ? `Review sent, with ${plural(sent.inline, 'comment')} on their lines.` : 'Review sent.'
+      good = true
+    })
+  const body = el('textarea')
+  body.value = draft.body
+  body.placeholder = 'What should the author know?'
+  body.setAttribute('aria-label', 'Review summary')
+  body.addEventListener('input', () => (draft.body = body.value))
+  body.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void submit()
+    if (e.key === 'Escape') void act(() => void (form = null))
+  })
+  if (!asking) queueMicrotask(() => body.focus())
+  const choices = postable(r).map((f) => {
+    const box = el('input')
+    box.type = 'checkbox'
+    box.checked = draft.ids.has(f.id)
+    box.addEventListener('change', () => (box.checked ? draft.ids.add(f.id) : draft.ids.delete(f.id)))
+    return el('label', 'choice', '', box, icon(f.source ? 'ask' : f.severity, 'muted'), el('span', 'title', f.title), el('span', 'muted', where(f)))
+  })
+  return el(
+    'section',
+    'form',
+    '',
+    el(
+      'span',
+      'seg',
+      '',
+      // GitHub takes only comments from a pull request's author.
+      ...EVENTS.filter(([event]) => !pr.mine || event === 'COMMENT').map(([event, label]) => {
+        const b = button(label, () => void (draft.event = event), '')
+        b.setAttribute('aria-pressed', String(draft.event === event))
+        return b
+      })
+    ),
+    body,
+    ...choices,
+    choices.length > 0 &&
+      el(
+        'p',
+        'muted',
+        inlineOk(r)
+          ? 'Ticked findings go on their lines of the pull request, under your name.'
+          : 'This workspace is not exactly what was pushed (uncommitted changes, or commits not pushed or not pulled), so ticked findings go in the review text with their file and line.'
+      ),
+    el('div', 'form-end', '', button(`Send to #${pr.number}`, submit, 'primary'), button('Cancel', () => void (form = null), 'ghost'))
+  )
+}
+
 function headerView(r: Review): HTMLElement {
   const open = r.findings.filter((f) => f.status === 'open')
   const fixable = open.filter((f) => f.severity !== 'info')
+  const toFix = fixTargets(r).length
   const busy = phaseText(phaseOf(r), r.findings)
   const adds = r.files.reduce((sum, f) => sum + f.adds, 0)
   const dels = r.files.reduce((sum, f) => sum + f.dels, 0)
@@ -353,6 +487,7 @@ function headerView(r: Review): HTMLElement {
       el('h1', '', '', icon('branch', 'muted'), el('span', '', r.branch), icon('arrow', 'muted'), el('span', 'base', r.base)),
       el('span', 'seg', '', tab('guide', 'Guide'), tab('files', 'Files'))
     ),
+    r.pr && prView(r, r.pr),
     el(
       'div',
       'meta',
@@ -371,15 +506,17 @@ function headerView(r: Review): HTMLElement {
       '',
       r.state === 'ready' &&
         !r.fix &&
-        fixable.length > 0 &&
-        button(`Fix ${plural(fixable.length, 'finding')} with agent`, () => request('review.fix', { workspaceId: r.workspaceId }), 'primary', 'wrench'),
+        toFix > 0 &&
+        button(`Fix ${plural(toFix, 'finding')} with agent`, () => request('review.fix', { workspaceId: r.workspaceId }), 'primary', 'wrench'),
       r.state !== 'reviewing' && !r.fix && button('Review again', () => request('review.run', { workspaceId: r.workspaceId }), 'outline', 'refresh'),
+      reviewable(r.pr) && !form && button('Review pull request', () => void (form = newForm(r, 'COMMENT')), 'outline', 'pr'),
       askBox(r, 'change', {})
     ),
     activityView(r)
   )
 }
 
+let synced = false
 const root = el('main')
 function render(): void {
   const r = review
@@ -388,9 +525,24 @@ function render(): void {
     return
   }
   const problem = notice || r.error
+  // Commits landed after the review: its lines and findings are about older code.
+  const moved = r.state !== 'reviewing' && !r.fix && r.headNow && r.headNow !== r.headSha
   root.replaceChildren(
     headerView(r),
-    ...(problem ? [el('div', 'notice', '', icon('warning'), el('p', '', problem))] : []),
+    ...(problem ? [el('div', notice && good ? 'notice good' : 'notice', '', icon(notice && good ? 'check' : 'warning'), el('p', '', problem))] : []),
+    ...(moved
+      ? [
+          el(
+            'div',
+            'notice news',
+            '',
+            icon('info'),
+            el('p', '', 'This branch has new commits since this review.'),
+            button('Review again', () => request('review.run', { workspaceId: r.workspaceId }), 'outline', 'refresh')
+          )
+        ]
+      : []),
+    ...(form && reviewable(r.pr) ? [formView(r, r.pr, form)] : []),
     el(
       'section',
       '',
@@ -412,6 +564,17 @@ setInterval(() => {
   })
 }, 1000)
 
+// Devin Review's keys: approve, request changes, comment, and load what is new.
+document.addEventListener('keydown', (e) => {
+  const r = review
+  if (!r || e.metaKey || e.ctrlKey || e.altKey || (e.target as Element | null)?.closest?.('input, textarea')) return
+  const kind = ({ a: 'APPROVE', r: 'REQUEST_CHANGES', c: 'COMMENT' } as const)[e.key]
+  if (e.key === 'n') void act(() => request('review.refresh', { workspaceId: r.workspaceId }))
+  // An open form keeps its words and ticks: the key changes only its kind.
+  else if (kind && reviewable(r.pr) && (kind === 'COMMENT' || !r.pr.mine))
+    void act(() => void (form ? (form.event = kind) : (form = newForm(r, kind))))
+})
+
 /** The diff is set in the font and size of Orca's own file editor. */
 function useTypography(t: { cssFontFamily: string; fontSize: number; fontLigatures: boolean }): void {
   document.documentElement.style.setProperty('--code-font', t.cssFontFamily)
@@ -429,4 +592,9 @@ orca.document?.onDidChange((doc) => {
     review = null
   }
   render()
+  // Once per tab: the pull request and HEAD may have moved since the file was written.
+  if (review && review.state !== 'reviewing' && !synced) {
+    synced = true
+    void request('review.refresh', { workspaceId: review.workspaceId }).catch(() => undefined)
+  }
 })

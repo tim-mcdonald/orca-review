@@ -30,7 +30,7 @@ code { font: .92em var(--code-font, var(--orca-font-mono, ui-monospace, monospac
 .dels { color: ${mix(RED, 75, FG)}; margin-left: 6px; }
 
 button { font: 500 12px/1 var(--orca-font-sans, system-ui); height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; color: ${FG}; background: transparent; border: 1px solid transparent; border-radius: calc(${RADIUS} - 2px); }
-button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 1px; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 1px; }
 button:disabled { opacity: .6; cursor: default; }
 button.outline { border-color: var(--orca-input); }
 button.outline:hover:not(:disabled), button.ghost:hover:not(:disabled) { background: var(--orca-accent); color: var(--orca-accent-foreground); }
@@ -44,6 +44,16 @@ button.link:hover { color: ${FG}; text-decoration: underline; }
 .seg button[aria-pressed="true"] { background: var(--orca-background); color: ${FG}; box-shadow: 0 1px 2px rgb(0 0 0 / .2); }
 input { font: inherit; height: 28px; box-sizing: border-box; padding: 0 10px; min-width: min(320px, 60vw); color: ${FG}; background: transparent; border: 1px solid var(--orca-input); border-radius: calc(${RADIUS} - 2px); }
 .ask { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+input[type="checkbox"] { min-width: 0; height: auto; padding: 0; margin: 0; accent-color: var(--orca-primary); }
+textarea { font: inherit; width: 100%; min-height: 72px; box-sizing: border-box; padding: 8px 10px; resize: vertical; color: ${FG}; background: transparent; border: 1px solid var(--orca-input); border-radius: calc(${RADIUS} - 2px); }
+
+.pr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 10px; }
+button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: ${FG}; }
+.form { display: grid; gap: 10px; margin-top: 12px; padding: 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
+.form .seg { justify-self: start; }
+.form-end { display: flex; align-items: center; gap: 6px; }
+.choice { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.choice .title { min-width: 0; overflow-wrap: anywhere; }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border: 1px solid ${BORDER}; border-radius: 999px; font-size: 12px; font-weight: 500; color: ${FG}; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: ${MUTED}; }
@@ -72,6 +82,11 @@ input { font: inherit; height: 28px; box-sizing: border-box; padding: 0 10px; mi
 
 .notice { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; padding: 10px 12px; border-radius: calc(${RADIUS} + 2px); border: 1px solid ${mix(RED, 40)}; background: ${mix(RED, 10)}; }
 .notice .icon { margin-top: 2px; color: ${mix(RED, 75, FG)}; }
+.notice.good { border-color: ${mix(GREEN, 40)}; background: ${mix(GREEN, 10)}; }
+.notice.good .icon { color: ${GREEN}; }
+.notice.news { align-items: center; border-color: ${BORDER}; background: var(--orca-card); }
+.notice.news .icon { margin-top: 0; color: ${MUTED}; }
+.notice.news button { margin-left: auto; }
 .clear { display: flex; align-items: center; gap: 8px; color: ${MUTED}; }
 .clear .icon { color: ${GREEN}; }
 
@@ -97,6 +112,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .finding > header .icon { margin-top: 3px; color: ${MUTED}; }
 .finding.bug > header .icon { color: ${mix(RED, 80, FG)}; }
 .finding.warning > header .icon { color: ${AMBER}; }
+.finding.said > header .icon { color: ${MUTED}; }
 .finding.fixed > header .icon { color: ${GREEN}; }
 .finding .title { flex: 1; font-weight: 600; min-width: 0; }
 .finding .id { font-size: 11px; color: ${MUTED}; font-variant-numeric: tabular-nums; }
@@ -118,6 +134,9 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .row.add { background: ${mix(GREEN, 15)}; }
 .row.del { background: ${mix(RED, 15)}; }
 .no { text-align: right; color: ${mix(MUTED, 70)}; user-select: none; }
+button.no { display: block; width: 100%; height: auto; padding: 0; border: 0; border-radius: 0; font: inherit; cursor: pointer; }
+.row:hover button.no, button.no:focus-visible { color: ${FG}; text-decoration: underline; }
+.line-box { margin: 6px 12px 6px 9ch; font: 13px/1.55 var(--orca-font-sans, system-ui); }
 .sign { text-align: center; user-select: none; color: ${MUTED}; }
 .row.add .sign { color: ${mix(GREEN, 80, FG)}; }
 .row.del .sign { color: ${mix(RED, 80, FG)}; }

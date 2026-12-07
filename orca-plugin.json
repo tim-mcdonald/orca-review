@@ -4,7 +4,7 @@
   "id": "review-loop",
   "name": "Review Loop",
   "version": "0.1.0",
-  "description": "Review a workspace's changes before they become a PR: a read-only agent groups the diff in reading order, explains each group and flags bugs. Send findings to an agent to fix, and they are re-checked when it finishes.",
+  "description": "Review a workspace's changes before they become a PR: a read-only agent groups the diff in reading order, explains each group and flags bugs. Send findings to an agent to fix, and they are re-checked when it finishes. With a GitHub pull request, comment on lines and send your review with the findings you choose.",
   "repository": "https://github.com/tim-mcdonald/orca-review",
   "license": "MIT",
   "engines": {

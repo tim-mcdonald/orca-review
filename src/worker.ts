@@ -5,8 +5,9 @@ import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
-import { askReviewer, collectDiff, hideReviewDir } from './git'
-import { applyReply, askPrompt, counts, fixPrompt, fixTargets, phaseOf, reviewPrompt } from './guide'
+import { askReviewer, collectDiff, headOf, hideReviewDir } from './git'
+import { addComment, applyReply, askPrompt, counts, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, reviewDraft, reviewPrompt } from './guide'
+import { loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review } from './protocol'
 
 type Workspace = { id: string; name: string; path: string }
@@ -141,12 +142,14 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
 async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Promise<void> {
   const settings = await readSettings(orca)
   const previous = await load(ws)
-  const diff = await collectDiff(ws.path, settings.baseBranch)
+  const found = await loadPr(ws.path, true)
+  // A pull request is reviewed against the branch it merges into, which is not always the default one.
+  const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
   const { files, hunks } = parseDiff(diff.patch)
   if (files.length === 0) throw new Error(`No changes against ${diff.base}`)
   // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
   const carried = previous?.branch === diff.branch ? previous : null
-  const started: Review = {
+  const fresh: Review = {
     schema: SCHEMA,
     workspaceId: ws.id,
     branch: diff.branch,
@@ -154,6 +157,9 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     baseSha: diff.baseSha,
     headSha: diff.headSha,
     dirty: diff.dirty,
+    headNow: diff.headSha,
+    // A failed read (offline, signed out) keeps the pull request already known.
+    ...(found ? { pr: found.pr } : carried?.pr ? { pr: carried.pr } : {}),
     state: 'reviewing',
     startedAt: Date.now(),
     round: (carried?.round ?? 0) + 1,
@@ -164,6 +170,8 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     findings: carried?.findings ?? [],
     nextFinding: carried?.nextFinding ?? 1
   }
+  // Only threads that were read: a failed read must not pass for "all resolved".
+  const started = found?.threads ? mergeThreads(fresh, found.threads) : fresh
   await hideReviewDir(ws.path).catch((e: unknown) => orca.log(`git exclude: ${message(e)}`))
   await save(orca, ws, started)
 
@@ -283,6 +291,24 @@ async function launchFix(
   return { terminalId }
 }
 
+/**
+ * Reads the pull request and HEAD again and writes what changed into the review file: its state
+ * and checks, new commits, and unresolved threads as findings.
+ */
+async function syncPr(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> {
+  const [found, headNow] = await Promise.all([loadPr(ws.path), headOf(ws.path).catch(() => undefined)])
+  // Read after the slow calls: only these fields are replaced, whatever else was saved meanwhile.
+  const review = await load(ws)
+  if (!review) return null
+  // A failed read (offline, signed out) keeps the pull request and the threads already known.
+  const seen = found ? { ...review, pr: found.pr } : review
+  // A running review saves from its own copy: threads merged now could be overwritten and their ids reused.
+  const next = found?.threads && review.state !== 'reviewing' ? mergeThreads(seen, found.threads) : seen
+  const now = { ...next, ...(headNow ? { headNow } : {}) }
+  if (JSON.stringify(now) !== JSON.stringify(review)) await save(orca, ws, now)
+  return now
+}
+
 async function reviewOf(orca: OrcaWorkerApi, workspaceId: string): Promise<{ ws: Workspace; review: Review }> {
   const ws = await workspaceOf(orca, workspaceId)
   const review = await load(ws)
@@ -339,13 +365,59 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     return { ok: true }
   })
-  handle('review.openFile', async ({ workspaceId, path }) => {
+  handle('review.openFile', async ({ workspaceId, path, line }) => {
     const { ws, review } = await reviewOf(orca, workspaceId)
     // Only a file of the reviewed change, never a path the tab made up.
     if (!review.files.some((f) => f.path === path && f.status !== 'deleted'))
       throw new Error('That file is not part of this review')
-    await orca.host.call('editor.open', { workspaceId: ws.id, path })
+    // Orca's CLI opens at a line, the host call does not: it is the fallback.
+    if (!(Number.isInteger(line) && line && line > 0 && (await openAt(ws.path, path, line))))
+      await orca.host.call('editor.open', { workspaceId: ws.id, path })
     return { ok: true }
+  })
+  handle('review.refresh', async ({ workspaceId }) => {
+    await syncPr(orca, await workspaceOf(orca, workspaceId))
+    return { ok: true }
+  })
+  handle('review.checks', async () => {
+    await orca.host.call('commands.run', { action: 'sidebar.checks.toggle' })
+    return { ok: true }
+  })
+  handle('review.comment', async ({ workspaceId, hunkId, line, text }) => {
+    const { ws, review } = await reviewOf(orca, workspaceId)
+    if (review.state === 'reviewing') throw new Error('Wait for the review to finish before commenting')
+    const added = addComment(review, hunkId, line, String(text ?? ''))
+    if (!added) throw new Error('Type a comment on a line the diff shows')
+    await save(orca, ws, added.review)
+    return { id: added.id }
+  })
+  handle('review.submit', async ({ workspaceId, event, body, ids }) => {
+    if (event !== 'COMMENT' && event !== 'APPROVE' && event !== 'REQUEST_CHANGES') throw new Error('Unknown kind of review')
+    const ws = await workspaceOf(orca, workspaceId)
+    // Read again first: whether findings may go on their lines depends on what is pushed right now.
+    const review = await syncPr(orca, ws)
+    const pr = review?.pr
+    if (!review || !pr) throw new Error('This workspace has no pull request on GitHub')
+    if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`Pull request #${pr.number} is ${pr.state}`)
+    if (pr.mine && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
+    const chosen = postable(review).filter((f) => Array.isArray(ids) && ids.includes(f.id))
+    const words = String(body ?? '').slice(0, 20_000)
+    let draft = reviewDraft(review, words, chosen)
+    if (event !== 'APPROVE' && !draft.body && draft.comments.length === 0) throw new Error('Write a comment or choose a finding first')
+    let url: string
+    try {
+      url = await postReview(ws.path, pr, event, draft)
+    } catch (e) {
+      // GitHub refuses a line its own diff does not show (another base branch): send the same findings as text.
+      if (draft.comments.length === 0 || !message(e).includes('HTTP 422')) throw e
+      draft = reviewDraft(review, words, chosen, false)
+      url = await postReview(ws.path, pr, event, draft)
+    }
+    const now = (await load(ws)) ?? review
+    await save(orca, ws, { ...now, findings: now.findings.map((f) => (chosen.some((c) => c.id === f.id) ? { ...f, posted: true } : f)) })
+    // The decision and the threads on the pull request changed: read them back.
+    await syncPr(orca, ws).catch((e: unknown) => orca.log(`pull request: ${message(e)}`))
+    return { url, inline: draft.comments.length }
   })
   handle('review.state', async (): Promise<PanelState> => {
     const ws = await workspaceOf(orca).catch(() => null)
@@ -362,6 +434,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         round: r.round,
         summary: r.summary,
         findings: r.findings,
+        ...(r.pr ? { pr: r.pr } : {}),
         phase: phaseOf(r)
       }
     }

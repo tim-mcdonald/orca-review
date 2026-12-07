@@ -18,7 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import { phaseText } from './guide'
+import { fixTargets, phaseText, prText } from './guide'
 import type { Finding, PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
@@ -59,7 +59,8 @@ export default function Panel() {
   // Clean means no open bug or warning: info findings are notes, shown in the review tab only.
   const all = r?.findings.filter((f) => f.status === 'open') ?? []
   const open = all.filter((f) => f.severity !== 'info')
-  const fixable = open.length
+  // Threads from the pull request are open too, but go to an agent one at a time, from the tab.
+  const fixable = r ? fixTargets(r).length : 0
   const notes = all.length - fixable
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
   const busy = r && phaseText(r.phase, r.findings)
@@ -86,6 +87,7 @@ export default function Panel() {
           description="A read-only agent groups this workspace's changes in reading order and flags bugs."
         />
       )}
+      {r?.pr && <Text muted>{`Pull request ${prText(r.pr)}`}</Text>}
       {busy && <Spinner label={busy.title} />}
       {r?.state === 'ready' && <Text muted>{r.summary}</Text>}
       <Row gap="xs" wrap>

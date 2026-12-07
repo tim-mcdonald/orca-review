@@ -80,7 +80,8 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 const resolves = async (cwd: string, ref: string): Promise<boolean> =>
   (await exec.run('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd })).code === 0
 
-async function baseRef(cwd: string, setting: string): Promise<string> {
+/** `prefer`: the branch the pull request merges into, used when the person set none and it is here. */
+async function baseRef(cwd: string, setting: string, prefer?: string): Promise<string> {
   if (setting) {
     // A leading dash would be read by git as an option.
     if (setting.startsWith('-') || !(await resolves(cwd, setting)))
@@ -88,7 +89,7 @@ async function baseRef(cwd: string, setting: string): Promise<string> {
     return setting
   }
   const head = await exec.run('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], { cwd })
-  for (const ref of [head.stdout.trim(), 'origin/main', 'origin/master', 'main', 'master'])
+  for (const ref of [prefer, head.stdout.trim(), 'origin/main', 'origin/master', 'main', 'master'])
     if (ref && (await resolves(cwd, ref))) return ref
   throw new Error('No base branch found: set one in Settings, Plugins, Review Loop')
 }
@@ -106,10 +107,10 @@ export type Collected = {
 }
 
 /** The workspace's changes against where its branch left the base: commits, uncommitted and new files. */
-export async function collectDiff(cwd: string, baseSetting: string): Promise<Collected> {
+export async function collectDiff(cwd: string, baseSetting: string, prefer?: string): Promise<Collected> {
   const branch = (await git(cwd, 'rev-parse', '--abbrev-ref', 'HEAD')).trim()
   const headSha = (await git(cwd, 'rev-parse', 'HEAD')).trim()
-  const base = await baseRef(cwd, baseSetting)
+  const base = await baseRef(cwd, baseSetting, prefer)
   const baseSha = (await git(cwd, 'merge-base', 'HEAD', base)).trim()
   let patch = await git(cwd, 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--')
   const untracked = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z'))
@@ -128,6 +129,8 @@ export async function collectDiff(cwd: string, baseSetting: string): Promise<Col
   const dirty = (await git(cwd, 'status', '--porcelain')).trim() !== ''
   return { branch, base, baseSha, headSha, dirty, patch }
 }
+
+export const headOf = async (cwd: string): Promise<string> => (await git(cwd, 'rev-parse', 'HEAD')).trim()
 
 /** Keeps the review folder out of `git status` without touching the repository's .gitignore. */
 export async function hideReviewDir(cwd: string): Promise<void> {
