@@ -1,0 +1,111 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "review-loop",
+  "name": "Review Loop",
+  "version": "0.1.0",
+  "description": "Review a workspace's changes before they become a PR: a read-only agent groups the diff in reading order, explains each group and flags bugs. Send findings to an agent to fix, and they are re-checked when it finishes.",
+  "repository": "https://github.com/tim-mcdonald/orca-review",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "review",
+        "title": "Review",
+        "icon": "bug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "review",
+        "title": "Review",
+        "extensions": [".orcareview.json"],
+        "entry": "editor/main.ts",
+        "priority": "default",
+        "frame": "isolated"
+      }
+    ],
+    "commands": [
+      { "id": "review", "title": "Review Loop: Review this workspace's changes", "when": "workspace" },
+      { "id": "open", "title": "Review Loop: Open review", "when": "workspace" },
+      { "id": "fix", "title": "Review Loop: Fix open findings with an agent", "when": "workspace" }
+    ],
+    "statusBarItems": [
+      { "id": "review", "text": "Review", "icon": "bug", "tooltip": "Review Loop: open this workspace's review", "command": "open" }
+    ],
+    "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
+    "hooks": [{ "event": "agent.launch.before" }],
+    "settings": [
+      {
+        "key": "agent",
+        "title": "Fixing agent",
+        "description": "The agent Orca launches in the workspace to fix findings and answer questions, by its Orca id (claude, codex, cursor, gemini, ...). The review itself always runs on Claude Code, headless and read-only.",
+        "type": "string",
+        "default": "claude",
+        "maxLength": 40
+      },
+      {
+        "key": "model",
+        "title": "Reviewer model",
+        "description": "The Claude Code model that reviews (sonnet, opus, haiku or a full model id). Leave empty for Claude Code's default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "Claude Code's default"
+      },
+      {
+        "key": "fixModel",
+        "title": "Fixing model",
+        "description": "The model for the fixing agent, which also answers questions, when that agent is Claude Code (sonnet, opus, haiku or a full model id). Leave empty to use the reviewer model. Other fixing agents use their own default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "Same as the reviewer model"
+      },
+      {
+        "key": "baseBranch",
+        "title": "Base branch",
+        "description": "What a workspace's changes are compared against. Leave empty to use the remote's default branch.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200,
+        "placeholder": "origin/main"
+      },
+      {
+        "key": "fixRounds",
+        "title": "Fix rounds",
+        "description": "After you press Fix, how many rounds of fix then re-check may run on their own while bugs or warnings stay open. Later rounds start the agent with your usual permissions without asking again, and the findings come from the reviewed code, which can contain misleading text. Keep this at 1 unless you have checked the findings.",
+        "type": "integer",
+        "default": 1,
+        "minimum": 1,
+        "maximum": 5
+      },
+      {
+        "key": "extraInstructions",
+        "title": "Extra review instructions",
+        "description": "Added to the reviewer's prompt.",
+        "type": "string",
+        "default": "",
+        "maxLength": 2000,
+        "multiline": true,
+        "placeholder": "e.g. Call out any change to IAM policies or security groups."
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "notifications:show" }
+  ]
+}
