@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
 import { askReviewer, collectDiff, headOf, hideReviewDir } from './git'
-import { addComment, applyReply, askPrompt, counts, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, reviewDraft, reviewPrompt } from './guide'
+import { addComment, applyReply, askPrompt, counts, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, reviewDraft, reviewPrompt } from './guide'
 import { loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review } from './protocol'
 
@@ -397,27 +397,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Read again first: whether findings may go on their lines depends on what is pushed right now.
     const review = await syncPr(orca, ws)
     const pr = review?.pr
-    if (!review || !pr) throw new Error('This workspace has no pull request on GitHub')
-    if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`Pull request #${pr.number} is ${pr.state}`)
+    if (!review || !pr) throw new Error('This workspace has no pull request on GitHub or merge request on GitLab')
+    if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`The ${prNoun(pr)} ${prRef(pr)} is ${pr.state}`)
     if (pr.mine && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
     const chosen = postable(review).filter((f) => Array.isArray(ids) && ids.includes(f.id))
     const words = String(body ?? '').slice(0, 20_000)
-    let draft = reviewDraft(review, words, chosen)
+    const draft = reviewDraft(review, words, chosen)
     if (event !== 'APPROVE' && !draft.body && draft.comments.length === 0) throw new Error('Write a comment or choose a finding first')
-    let url: string
-    try {
-      url = await postReview(ws.path, pr, event, draft)
-    } catch (e) {
-      // GitHub refuses a line its own diff does not show (another base branch): send the same findings as text.
-      if (draft.comments.length === 0 || !message(e).includes('HTTP 422')) throw e
-      draft = reviewDraft(review, words, chosen, false)
-      url = await postReview(ws.path, pr, event, draft)
-    }
+    const sent = await postReview(ws.path, pr, event, draft)
+    // GitLab takes a review in parts: when a later part failed, only what went is marked as sent.
+    const went = new Set(sent.error ? sent.inline : chosen.map((f) => f.id))
     const now = (await load(ws)) ?? review
-    await save(orca, ws, { ...now, findings: now.findings.map((f) => (chosen.some((c) => c.id === f.id) ? { ...f, posted: true } : f)) })
-    // The decision and the threads on the pull request changed: read them back.
-    await syncPr(orca, ws).catch((e: unknown) => orca.log(`pull request: ${message(e)}`))
-    return { url, inline: draft.comments.length }
+    await save(orca, ws, { ...now, findings: now.findings.map((f) => (went.has(f.id) ? { ...f, posted: true } : f)) })
+    // The decision and the threads changed: read them back.
+    await syncPr(orca, ws).catch((e: unknown) => orca.log(`${prNoun(pr)}: ${message(e)}`))
+    if (sent.error) throw new Error(sent.error)
+    return { url: sent.url, inline: sent.inline.length }
   })
   handle('review.state', async (): Promise<PanelState> => {
     const ws = await workspaceOf(orca).catch(() => null)

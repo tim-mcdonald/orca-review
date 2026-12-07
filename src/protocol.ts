@@ -48,7 +48,7 @@ export type Finding = {
   posted?: boolean
 }
 
-/** The workspace's GitHub pull request, as last read. */
+/** The workspace's GitHub pull request or GitLab merge request, as last read. */
 export type PullRequest = {
   number: number
   title: string
@@ -62,6 +62,8 @@ export type PullRequest = {
   checks: { passing: number; failing: number; pending: number }
   /** The signed-in GitHub user wrote it: GitHub takes only a comment review from them. */
   mine: boolean
+  /** A GitLab merge request: its other two diff refs (the third is `headSha`), which a comment on a line names. */
+  gitlab?: { base: string; start: string }
 }
 export type ReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
 
@@ -128,7 +130,7 @@ declare module 'orca' {
       input: { workspaceId: string; hunkId: string; line: number; text: string }
       output: { id: string }
     }
-    /** Submits a review to the pull request with the findings named, on their lines when they match what was pushed. */
+    /** Submits a review to the pull or merge request with the findings named, on their lines when they match what was pushed. */
     'review.submit': {
       input: { workspaceId: string; event: ReviewEvent; body: string; ids: string[] }
       output: { url: string; inline: number }

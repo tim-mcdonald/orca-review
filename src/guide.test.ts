@@ -224,31 +224,42 @@ test('threads from the pull request are added once, settled when resolved there,
   assert.equal(mergeThreads(first, [thread, stale]), first)
   // Anyone can write a thread: "fix all" leaves it out, a press on its card sends it, and it is never sent back.
   assert.deepEqual(fixTargets(first), [])
-  assert.match(fixPrompt(first, fixTargets(first, ['F1'])), /F1 \[comment by bob on the pull request\] a\.ts:2/)
+  assert.match(fixPrompt(first, fixTargets(first, ['F1'])), /F1 \[review comment by bob\] a\.ts:2/)
   assert.deepEqual(postable(first), [])
   const later = mergeThreads(first, [stale])
   assert.deepEqual(later.findings.map((f) => [f.id, f.status, f.note]), [
-    ['F1', 'fixed', 'Resolved on the pull request.'],
+    ['F1', 'fixed', 'Resolved in its thread.'],
+    ['F2', 'open', undefined]
+  ])
+  // Reopened in its thread: open here again, with no second card.
+  assert.deepEqual(mergeThreads(later, [thread, stale]).findings.map((f) => [f.id, f.status, f.note]), [
+    ['F1', 'open', undefined],
     ['F2', 'open', undefined]
   ])
 })
 
 test('a review carries findings on their lines only when the workspace is what was pushed', () => {
   const findings = [
-    { id: 'F1', severity: 'bug' as const, title: 'Breaks for @alice', detail: 'It fails.', suggestion: 'Guard it.', file: 'a.ts', line: 2, status: 'open' as const },
-    { id: 'F2', severity: 'warning' as const, title: 'Whole file', detail: '', file: 'b.ts', status: 'open' as const },
+    { id: 'F1', severity: 'bug' as const, title: 'Breaks for @alice', detail: 'It fails.\n/merge', suggestion: 'Guard it.', file: 'a.ts', line: 2, status: 'open' as const },
+    { id: 'F4', severity: 'warning' as const, title: 'Kept line', detail: '', file: 'a.ts', line: 1, status: 'open' as const },
+    // No line: its file is the reviewer's word, unchecked against the diff.
+    { id: 'F2', severity: 'warning' as const, title: 'Whole file', detail: '', file: 'b.ts`\n/merge @carol', status: 'open' as const },
     { id: 'F3', severity: 'warning' as const, title: 'ping @bob here', detail: '', file: 'b.ts', line: 1, status: 'open' as const, source: 'you' as const }
   ]
   const r = review({ pr: PR, findings })
   assert.equal(inlineOk(r), true)
   const draft = reviewDraft(r, ' Looks close. ', findings)
   assert.deepEqual(draft.comments, [
-    // The reviewer's words name nobody: a mention would notify them. The person's own words go as typed.
-    { path: 'a.ts', line: 2, side: 'RIGHT', body: '**Bug: Breaks for @\u200balice**\n\nIt fails.\n\nSuggested fix: Guard it.' },
-    { path: 'b.ts', line: 1, side: 'RIGHT', body: 'ping @bob here' }
+    // The reviewer's words name nobody and run nothing: a mention would notify them, and on GitLab
+    // a line that starts with a slash is a command. The person's own words go as typed.
+    { id: 'F1', path: 'a.ts', line: 2, side: 'RIGHT', body: '**Bug: Breaks for @\u200balice**\n\nIt fails.\n\u200b/merge\n\nSuggested fix: Guard it.' },
+    // An unchanged line carries its number in the old file too: GitLab needs both.
+    { id: 'F4', path: 'a.ts', line: 1, side: 'RIGHT', body: '**Warning: Kept line**', oldLine: 1 },
+    { id: 'F3', path: 'b.ts', line: 1, side: 'RIGHT', body: 'ping @bob here' }
   ])
   // A finding with no line is listed under the person's words.
-  assert.equal(draft.body, 'Looks close.\n\n`b.ts`\n\n**Warning: Whole file**')
+  // Its place stays one line inside backticks, where it names nobody and starts no command.
+  assert.equal(draft.body, 'Looks close.\n\n`b.ts /merge @carol`\n\n**Warning: Whole file**')
 
   // Uncommitted work, a commit not pushed, or a push not pulled: a line number could name other code there.
   for (const off of [{ dirty: true }, { headNow: 'later' }, { pr: { ...PR, headSha: 'pushed' } }]) {

@@ -1,7 +1,7 @@
 // The review tab. It only draws the review file: every action is a request to the worker, which
 // rewrites the file, and Orca hands the new document back. Text from the review is always set
 // as text, never as HTML: the reviewer's words and the diff are untrusted.
-import { fixTargets, inlineOk, phaseOf, phaseText, postable } from '../src/guide'
+import { fixTargets, inlineOk, phaseOf, phaseText, postable, prNoun, prRef } from '../src/guide'
 import {
   SCHEMA,
   type FileDiff,
@@ -158,8 +158,8 @@ function findingCard(r: Review, f: Finding, inline = false): HTMLElement {
       '',
       el('span', '', f.source === 'you' ? 'Your comment' : f.source === 'pr' ? `Comment by ${f.author}` : SEVERITY[f.severity]),
       !inline && (inDiff ? button(where(f), openFile, 'link') : el('span', '', where(f))),
-      f.url && button('on the pull request', () => openUrl(f.url ?? ''), 'link'),
-      f.posted && el('span', '', 'Sent to the pull request')
+      f.url && button('open thread', () => openUrl(f.url ?? ''), 'link'),
+      f.posted && el('span', '', 'Sent with a review')
     ),
     f.detail && prose('', f.detail),
     f.suggestion && el('div', 'box', '', el('span', 'label', 'Suggested fix'), prose('', f.suggestion)),
@@ -365,7 +365,7 @@ const PR_STATE = { open: ['success', 'Open'], draft: ['', 'Draft'], merged: ['',
 const DECISION = { approved: ['fixed', 'Approved'], changes_requested: ['bug', 'Changes requested'], review_required: ['', 'Review required'] } as const
 const reviewable = (pr: PullRequest | undefined): pr is PullRequest => pr?.state === 'open' || pr?.state === 'draft'
 
-/** The pull request, as Orca's own pull request tab and Checks panel show it in full. */
+/** The pull or merge request, as Orca's own review tab and Checks panel show it in full. */
 function prView(r: Review, pr: PullRequest): HTMLElement {
   const { passing, failing, pending } = pr.checks
   const total = passing + failing + pending
@@ -376,13 +376,13 @@ function prView(r: Review, pr: PullRequest): HTMLElement {
   )
   checks.title = "Show or hide Orca's Checks panel"
   const refresh = button('Refresh', () => request('review.refresh', { workspaceId: r.workspaceId }), 'ghost', 'refresh')
-  refresh.title = 'Read the pull request again (n)'
+  refresh.title = `Read the ${prNoun(pr)} again (n)`
   return el(
     'div',
     'pr',
     '',
     icon('pr', 'muted'),
-    button(`#${pr.number} ${pr.title}`, () => openUrl(pr.url), 'link plain'),
+    button(`${prRef(pr)} ${pr.title}`, () => openUrl(pr.url), 'link plain'),
     el('span', `pill ${PR_STATE[pr.state][0]}`, '', el('span', 'dot'), el('span', '', PR_STATE[pr.state][1])),
     pr.decision && el('span', `chip ${DECISION[pr.decision][0]}`, DECISION[pr.decision][1]),
     total > 0 && checks,
@@ -403,7 +403,7 @@ const EVENTS: readonly (readonly [ReviewEvent, string])[] = [
   ['REQUEST_CHANGES', 'Request changes']
 ]
 
-/** The review to send to the pull request: its kind, the person's words, and the findings to carry. */
+/** The review to send: its kind, the person's words, and the findings to carry. */
 function formView(r: Review, pr: PullRequest, draft: NonNullable<typeof form>): HTMLElement {
   const submit = () =>
     act(async () => {
@@ -451,10 +451,10 @@ function formView(r: Review, pr: PullRequest, draft: NonNullable<typeof form>): 
         'p',
         'muted',
         inlineOk(r)
-          ? 'Ticked findings go on their lines of the pull request, under your name.'
+          ? `Ticked findings go on their lines of the ${prNoun(pr)}, under your name${pr.gitlab ? ', each as its own thread' : ''}.`
           : 'This workspace is not exactly what was pushed (uncommitted changes, or commits not pushed or not pulled), so ticked findings go in the review text with their file and line.'
       ),
-    el('div', 'form-end', '', button(`Send to #${pr.number}`, submit, 'primary'), button('Cancel', () => void (form = null), 'ghost'))
+    el('div', 'form-end', '', button(`Send to ${prRef(pr)}`, submit, 'primary'), button('Cancel', () => void (form = null), 'ghost'))
   )
 }
 
@@ -509,7 +509,7 @@ function headerView(r: Review): HTMLElement {
         toFix > 0 &&
         button(`Fix ${plural(toFix, 'finding')} with agent`, () => request('review.fix', { workspaceId: r.workspaceId }), 'primary', 'wrench'),
       r.state !== 'reviewing' && !r.fix && button('Review again', () => request('review.run', { workspaceId: r.workspaceId }), 'outline', 'refresh'),
-      reviewable(r.pr) && !form && button('Review pull request', () => void (form = newForm(r, 'COMMENT')), 'outline', 'pr'),
+      reviewable(r.pr) && !form && button(`Review ${prNoun(r.pr)}`, () => void (form = newForm(r, 'COMMENT')), 'outline', 'pr'),
       askBox(r, 'change', {})
     ),
     activityView(r)

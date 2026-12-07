@@ -8,7 +8,8 @@ when it finishes.
 It reviews the focused workspace's branch against its base branch, uncommitted and new files
 included, so it works the same for GitHub and GitLab repositories and needs no PR.
 
-When the workspace has a GitHub pull request, the review is also where you review that pull
+When the workspace has a GitHub pull request or a GitLab merge request (read "pull request" below
+as either), the review is also where you review that pull
 request, as in Devin Review: it shows the pull request's state, takes your own comments on lines,
 and sends a review (comment, approve or request changes) with the findings you tick. It works
 with Orca's own pull request features and does not repeat them: the pull request is found through
@@ -30,7 +31,7 @@ Orca's Checks panel and pull request tab.
   or left open. Fix rounds (Settings) lets that repeat on its own, up to 5 rounds.
 - **Ask agent**: on the change, a finding or a hunk. It starts an agent in the workspace with that
   context and your question, and focuses its terminal.
-- **Pull request** (GitHub): the review tab shows its number, title, state, review decision and
+- **Pull request** (GitHub) or **merge request** (GitLab): the review tab shows its number, title, state, review decision and
   checks. The title opens it in the browser, the checks open Orca's Checks panel. The change is
   compared against the branch the pull request merges into.
 - **Your own comments**: press a line number in the diff to comment on that line. A comment is a
@@ -42,7 +43,7 @@ Orca's Checks panel and pull request tab.
   and a finding is sent once.
 - **Threads from the pull request**: unresolved review threads from other people show as findings
   marked with their author. Each can be sent to the agent from its card; "fix all" leaves them out.
-  A thread resolved on GitHub is marked fixed.
+  A thread resolved on GitHub or GitLab is marked fixed, and open again if it is reopened there.
 - **New commits**: the tab says when the branch moved since the review and offers a new one.
 - **Keys** in the review tab: `a` approve, `r` request changes, `c` comment, `n` read the pull
   request again.
@@ -52,7 +53,7 @@ Orca's Checks panel and pull request tab.
 ## Requirements
 
 Orca 1.4.259 or newer, `git`, and Claude Code (`claude`) installed and signed in. The workspace
-must be on this computer. The pull request features need the GitHub CLI (`gh`) signed in; without
+must be on this computer. The pull request features need the forge's CLI signed in, `gh` for GitHub or `glab` for GitLab; without
 it the review works as before, on the branch alone.
 
 ## Load it
@@ -93,10 +94,15 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    the reported input. The re-check starts once Orca has reported that agent done for 15 seconds
    (it reports done for an instant while an agent starts and between steps).
 
-7. The pull request is read with `gh pr view` (by Orca's link for the workspace, else by the
-   branch) when a review starts, when the review tab opens, on Refresh and before a review is
-   sent. A review is sent with `gh api` as the signed-in user, pinned to the reviewed commit. The
-   reviewer's words are sent with `@` mentions disarmed, since they come from code it read.
+7. The pull request is read with `gh pr view` or `glab mr view` (by Orca's link for the workspace,
+   else by the branch) when a review starts, when the review tab opens, on Refresh and before a
+   review is sent. A review is sent as the signed-in user, pinned to the reviewed commit. The
+   reviewer's words come from code it read, so they are sent with `@` mentions and GitLab quick
+   actions (a line that starts with `/`) disarmed.
+8. GitHub takes a review as one request. GitLab has no such thing, so it goes in parts: the
+   approval or the request for changes first (if GitLab refuses it, nothing is sent), then each
+   ticked finding as its own thread, then your summary as a comment. A finding GitLab refuses on
+   its line goes into that comment with its file and line.
 
 ## Settings
 
@@ -110,8 +116,9 @@ instructions.
 - Findings are an agent's reading of the diff: check them before you act. The fix prompt is built
   from those findings, so a fix only starts when you press the button (and continues only within
   the fix rounds you set).
-- Pull request features are GitHub only. A GitLab merge request is reviewed as a branch: nothing
-  is read from it or sent to it.
+- Pull request features cover GitHub and GitLab. On GitLab the checks are the head pipeline as
+  one check, and Request changes needs a GitLab tier that has it. Other forges are reviewed as a
+  branch: nothing is read from them or sent to them.
 - Threads from the pull request are other people's text. They go to an agent only when you press
   Fix on that thread's card, never with "fix all" or a later fix round.
 - No review queue, no merge button (Orca's pull request tab has one), no resolving threads, no

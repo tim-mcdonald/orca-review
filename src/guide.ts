@@ -143,7 +143,7 @@ export function addComment(review: Review, hunkId: string, line: number, words: 
 /** An unresolved review thread on the pull request, by its first comment. */
 export type Thread = { url: string; author: string; body: string; path: string; line?: number }
 
-const RESOLVED = 'Resolved on the pull request.'
+const RESOLVED = 'Resolved in its thread.'
 
 /**
  * Adds each unresolved thread as an open finding, once, and settles the ones resolved on the pull
@@ -159,7 +159,7 @@ export function mergeThreads(review: Review, threads: readonly Thread[]): Review
       changed = true
       return { ...f, status: 'fixed', note: RESOLVED }
     }
-    // Reopened on the pull request after being resolved there. Dismissed ones stay dismissed.
+    // Reopened in its thread after being resolved there. Dismissed ones stay dismissed.
     if (f.status === 'fixed' && f.note === RESOLVED && unresolved.has(f.url)) {
       changed = true
       const { note: _, ...rest } = f
@@ -193,9 +193,26 @@ function postBody(f: Finding): string {
     [`**${WORD[f.severity]}: ${f.title}**`, f.detail, f.suggestion && `Suggested fix: ${f.suggestion}`]
       .filter(Boolean)
       .join('\n\n')
-      // The reviewer's words come from code it read: they must not notify people by name.
+      // The reviewer's words come from code it read: they must not notify people by name,
       .replace(/@(?=\w)/g, '@\u200b')
+      // nor run a GitLab quick action (a line that starts with a slash, such as /merge).
+      .replace(/^(\s*)\//gm, '$1\u200b/')
   )
+}
+
+/** The old file's number for a line the diff shows unchanged; none for an added line. */
+function oldLine(hunks: readonly Hunk[], file: string, line: number): number | undefined {
+  for (const h of hunks) {
+    if (h.file !== file) continue
+    let o = h.oldStart
+    let n = h.newStart
+    for (const row of h.lines) {
+      if (row[0] !== '-' && n === line) return row[0] === ' ' ? o : undefined
+      if (row[0] !== '+') o++
+      if (row[0] !== '-') n++
+    }
+  }
+  return undefined
 }
 
 /** What a review sends: findings on their lines when `inline`, else listed under the person's own words. */
@@ -203,16 +220,28 @@ export function reviewDraft(review: Review, body: string, chosen: readonly Findi
   const onLine = chosen.filter((f) => inline && f.line)
   const listed = chosen.filter((f) => !onLine.includes(f))
   return {
-    body: [body.trim(), ...listed.map((f) => `\`${where(f)}\`\n\n${postBody(f)}`)].filter(Boolean).join('\n\n'),
-    comments: onLine.map((f) => ({ path: f.file, line: f.line as number, side: 'RIGHT' as const, body: postBody(f) }))
+    // The place is the reviewer's word too when it gave no line: kept to one line inside its
+    // backticks, it can name nobody and start no command.
+    body: [body.trim(), ...listed.map((f) => `\`${where(f).replace(/[\`\r\n]+/g, ' ')}\`\n\n${postBody(f)}`)].filter(Boolean).join('\n\n'),
+    comments: onLine.map((f) => {
+      const line = f.line as number
+      // GitLab names an unchanged line by both its numbers and a renamed file by both its paths.
+      const before = { oldLine: oldLine(review.hunks, f.file, line), oldPath: review.files.find((file) => file.path === f.file)?.from }
+      return { id: f.id, path: f.file, line, side: 'RIGHT' as const, body: postBody(f), ...(before.oldLine ? { oldLine: before.oldLine } : {}), ...(before.oldPath ? { oldPath: before.oldPath } : {}) }
+    })
   }
 }
+export type Draft = ReturnType<typeof reviewDraft>
 
-/** The pull request in a few words, for the tab, the panel and messages. */
+/** "#12" on GitHub, "!12" on GitLab. */
+export const prRef = (pr: PullRequest): string => `${pr.gitlab ? '!' : '#'}${pr.number}`
+export const prNoun = (pr: PullRequest): string => (pr.gitlab ? 'merge request' : 'pull request')
+
+/** The pull or merge request in a few words, for the panel. */
 export function prText(pr: PullRequest): string {
   const { passing, failing, pending } = pr.checks
   return [
-    `#${pr.number} ${pr.state}`,
+    `${pr.gitlab ? 'Merge' : 'Pull'} request ${prRef(pr)} ${pr.state}`,
     pr.decision.replace('_', ' '),
     failing > 0 ? `${plural(failing, 'check')} failing` : pending > 0 ? `${plural(pending, 'check')} running` : passing > 0 ? 'checks passed' : ''
   ]
@@ -336,7 +365,7 @@ export function fixTargets(review: Pick<Review, 'findings'>, ids?: readonly stri
 
 /** Who raised a finding, for the agent that fixes it. */
 const raisedBy = (f: Finding): string =>
-  f.source === 'pr' ? `comment by ${f.author} on the pull request` : f.source === 'you' ? "the person's own comment" : f.severity
+  f.source === 'pr' ? `review comment by ${f.author}` : f.source === 'you' ? "the person's own comment" : f.severity
 
 export function fixPrompt(review: Review, targets: readonly Finding[]): string {
   return [

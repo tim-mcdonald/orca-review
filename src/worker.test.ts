@@ -295,9 +295,10 @@ test('reviews a pull request: its base and threads, own comments, and a review s
     }
     if (args[0] === 'pr')
       return ok({ number: 7, title: 'Feature', url, state: 'OPEN', isDraft: false, baseRefName: 'main', headRefOid: head, reviewDecision: 'REVIEW_REQUIRED', author: { login: author }, statusCheckRollup: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }, { __typename: 'StatusContext', state: 'SUCCESS' }] })
+    if (args[1] === 'user') return ok({ login: 'me' })
     if (args[1] === 'graphql' && offline) return NONE
     if (args[1] === 'graphql')
-      return ok({ data: { viewer: { login: 'me' }, repository: { pullRequest: { reviewThreads: { nodes: [thread('bob', 1), thread('me', 2), { ...thread('eve', 3), isResolved: true }] } } } } })
+      return ok({ data: { repository: { pullRequest: { reviewThreads: { nodes: [thread('bob', 1), thread('me', 2), { ...thread('eve', 3), isResolved: true }] } } } } })
     posts.push({ args, ...(JSON.parse(options?.input ?? '{}') as object) })
     const lines = (posts.at(-1)?.comments as unknown[]).length > 0
     return refuseLines && lines ? { code: 1, stdout: '{"message":"Unprocessable Entity"}', stderr: 'gh: Unprocessable Entity (HTTP 422)' } : ok({ html_url: `${url}#pullrequestreview-1` })
@@ -379,6 +380,105 @@ test('reviews a pull request: its base and threads, own comments, and a review s
     const state = await worker.request('review.state')
     assert.deepEqual(state, JSON.parse(JSON.stringify(state)))
     assert.equal(state.review?.pr?.mine, true)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('reviews a GitLab merge request: threads, approval first, each finding as its own thread', async () => {
+  const dir = repo()
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString().trim()
+  git('add', '.')
+  git('commit', '-qm', 'change')
+  const head = git('rev-parse', 'HEAD')
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const url = 'https://gitlab.com/acme/platform/api/-/merge_requests/9'
+  const note = (username: string, id: number, position: unknown) => ({ resolvable: true, resolved: false, notes: { nodes: [{ author: { username }, body: `From ${username}`, url: `${url}#note_${id}`, position }] } })
+  const calls: { args: string[]; body?: Record<string, unknown> }[] = []
+  let refuse = ''
+  const ok = (value: unknown) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' })
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd === 'claude')
+      return ok({ type: 'result', result: JSON.stringify({ summary: 's', groups: [], findings: [{ severity: 'bug', title: 'Divides by zero', detail: 'Infinity', file: 'b.ts', line: 1 }] }) })
+    // Orca already links the merge request: it is read by that link and not linked again.
+    if (cmd.endsWith('orca')) return calls.push({ args }), ok({ result: { worktree: { linkedItems: [{ provider: 'gitlab', type: 'mr', number: 9, url }] } } })
+    assert.equal(cmd, 'glab')
+    if (args[0] === 'mr')
+      return calls.push({ args }), ok({ iid: 9, title: 'Feature', web_url: url, state: 'opened', draft: false, target_branch: 'main', sha: head, diff_refs: { base_sha: 'base', start_sha: 'start', head_sha: head }, detailed_merge_status: 'not_approved', author: { username: 'bob' }, head_pipeline: { status: 'failed' } })
+    const query = args.find((a) => a.startsWith('query=')) ?? ''
+    if (query.startsWith('query=mutation')) return calls.push({ args: ['request-changes', ...args.filter((x) => /^(path|iid)=/.test(x))] }), ok(refuse === 'changes' ? { data: { mergeRequestRequestChanges: { errors: ['Not allowed'] } } } : { data: { mergeRequestRequestChanges: { errors: [] } } })
+    // Two pages of discussions: Carol's thread is on the second.
+    if (query) {
+      const second = args.includes('after=c1')
+      const nodes = second ? [note('carol', 2, null), note('me', 3, null)] : [note('alice', 1, { newPath: 'a.ts', newLine: 1 }), { ...note('dan', 4, null), resolved: true }, { ...note('bot', 5, null), resolvable: false }]
+      return ok({ data: { currentUser: { username: 'me' }, project: { mergeRequest: { approvedBy: { nodes: [] }, discussions: { pageInfo: { hasNextPage: !second, endCursor: 'c1' }, nodes } } } } })
+    }
+    const body = JSON.parse(options?.input ?? '{}') as Record<string, unknown>
+    calls.push({ args: args.slice(4, 6), body })
+    // The merge request's own diff does not show b.ts line 1 (another base): GitLab refuses that thread.
+    if (refuse === 'notes' && args[5]?.endsWith('/notes')) return { code: 1, stdout: '{"message":"403 Forbidden"}', stderr: 'glab: 403' }
+    return String((body.position as { new_path?: string } | undefined)?.new_path) === 'b.ts' ? { code: 1, stdout: '{"message":"400 Bad request - Note {:line_code=>[\\"can\'t be blank\\"]}"}', stderr: 'glab: 400' } : ok({ id: 1 })
+  }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    const review = read()
+    assert.deepEqual(calls.find((c) => c.args[0] === 'mr')?.args, ['mr', 'view', '9', '-R', 'https://gitlab.com/acme/platform/api', '--output', 'json'])
+    assert.equal(calls.some((c) => c.args[0] === 'reference'), false)
+    assert.deepEqual([review.pr?.number, review.pr?.state, review.pr?.decision, review.pr?.gitlab], [9, 'open', 'review_required', { base: 'base', start: 'start' }])
+    // The pipeline of the head commit stands for the checks.
+    assert.deepEqual(review.pr?.checks, { passing: 0, failing: 1, pending: 0 })
+    // Unresolved threads from other people, one of them on no line; not the person's own, a resolved one or a plain comment.
+    assert.deepEqual(review.findings.map((f) => [f.id, f.author, f.file, f.line]), [['F1', 'alice', 'a.ts', 1], ['F2', 'carol', '', undefined], ['F3', undefined, 'b.ts', 1]])
+
+    await worker.request('review.comment', { workspaceId: 'w1', hunkId: 'h1', line: 1, text: 'Why 2?' })
+    calls.length = 0
+    const sent = await worker.request('review.submit', { workspaceId: 'w1', event: 'APPROVE', body: 'Looks good.', ids: ['F3', 'F4'] })
+    assert.deepEqual(sent, { url, inline: 1 })
+    const position = { position_type: 'text', base_sha: 'base', start_sha: 'start', head_sha: head, old_path: 'a.ts', new_path: 'a.ts', new_line: 1 }
+    // The approval goes first and names the reviewed commit; the thread GitLab refused goes with the words.
+    assert.deepEqual(calls.filter((c) => c.body), [
+      { args: ['POST', 'projects/acme%2Fplatform%2Fapi/merge_requests/9/approve'], body: { sha: head } },
+      { args: ['POST', 'projects/acme%2Fplatform%2Fapi/merge_requests/9/discussions'], body: { body: '**Bug: Divides by zero**\n\nInfinity', position: { ...position, old_path: 'b.ts', new_path: 'b.ts' } } },
+      { args: ['POST', 'projects/acme%2Fplatform%2Fapi/merge_requests/9/discussions'], body: { body: 'Why 2?', position } },
+      { args: ['POST', 'projects/acme%2Fplatform%2Fapi/merge_requests/9/notes'], body: { body: 'Looks good.\n\n`b.ts:1`\n\n**Bug: Divides by zero**\n\nInfinity' } }
+    ])
+    assert.deepEqual(read().findings.map((f) => !!f.posted), [false, false, true, true])
+
+    // A request for changes GitLab refuses sends nothing.
+    await worker.request('review.comment', { workspaceId: 'w1', hunkId: 'h1', line: 1, text: 'One more' })
+    calls.length = 0
+    refuse = 'changes'
+    await assert.rejects(worker.request('review.submit', { workspaceId: 'w1', event: 'REQUEST_CHANGES', body: '', ids: ['F5'] }), /refused the request for changes: .*Not allowed/)
+    assert.equal(calls.some((c) => c.body), false)
+    refuse = ''
+    await worker.request('review.submit', { workspaceId: 'w1', event: 'REQUEST_CHANGES', body: '', ids: ['F5'] })
+    assert.deepEqual(calls.filter((c) => c.args[0] === 'request-changes').at(-1)?.args, ['request-changes', 'path=acme/platform/api', 'iid=9'])
+    assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body?.body), ['One more'])
+
+    // The summary is refused after a thread went: the error says what was sent, and only that is marked sent.
+    await worker.request('review.comment', { workspaceId: 'w1', hunkId: 'h1', line: 1, text: 'On a line' })
+    await worker.request('review.comment', { workspaceId: 'w1', hunkId: 'h2', line: 1, text: 'Refused on its line' })
+    refuse = 'notes'
+    await assert.rejects(
+      worker.request('review.submit', { workspaceId: 'w1', event: 'APPROVE', body: 'Fine.', ids: ['F6', 'F7'] }),
+      /refused the summary comment: .*403 Forbidden\. Already sent: the approval, 1 of the comments on lines\./
+    )
+    assert.deepEqual(read().findings.filter((f) => f.id === 'F6' || f.id === 'F7').map((f) => !!f.posted), [true, false])
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {

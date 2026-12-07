@@ -87,7 +87,7 @@ export default function Panel() {
           description="A read-only agent groups this workspace's changes in reading order and flags bugs."
         />
       )}
-      {r?.pr && <Text muted>{`Pull request ${prText(r.pr)}`}</Text>}
+      {r?.pr && <Text muted>{prText(r.pr)}</Text>}
       {busy && <Spinner label={busy.title} />}
       {r?.state === 'ready' && <Text muted>{r.summary}</Text>}
       <Row gap="xs" wrap>
