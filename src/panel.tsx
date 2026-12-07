@@ -18,6 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
+import { phaseText } from './guide'
 import type { Finding, PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
@@ -55,9 +56,13 @@ export default function Panel() {
   if (!current.workspace)
     return <EmptyState icon="bug" title="No workspace" description="Focus a workspace to review its changes." />
   const r = current.review
-  const open = r?.findings.filter((f) => f.status === 'open') ?? []
-  const fixable = open.filter((f) => f.severity !== 'info').length
+  // Clean means no open bug or warning: info findings are notes, shown in the review tab only.
+  const all = r?.findings.filter((f) => f.status === 'open') ?? []
+  const open = all.filter((f) => f.severity !== 'info')
+  const fixable = open.length
+  const notes = all.length - fixable
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
+  const busy = r && phaseText(r.phase, r.findings)
   return (
     <Stack gap="md">
       <Row justify="between">
@@ -81,21 +86,22 @@ export default function Panel() {
           description="A read-only agent groups this workspace's changes in reading order and flags bugs."
         />
       )}
-      {r?.state === 'reviewing' && <Spinner label={`Reviewing ${r.branch} against ${r.base}`} />}
+      {busy && <Spinner label={busy.title} />}
       {r?.state === 'ready' && <Text muted>{r.summary}</Text>}
       <Row gap="xs" wrap>
         {r && <Button onPress={() => act('review.open')}>Open review</Button>}
-        {r?.state !== 'reviewing' && (
+        {r?.state !== 'reviewing' && (!r || r.phase === 'idle') && (
           <Button variant={r ? 'outline' : 'solid'} icon="refresh" onPress={() => act('review.run')}>
             {r ? 'Review again' : 'Review changes'}
           </Button>
         )}
-        {r?.state === 'ready' && !r.fixing && fixable > 0 && (
+        {r?.phase === 'idle' && r.state === 'ready' && fixable > 0 && (
           <Button variant="outline" icon="agent" onPress={() => act('review.fix')}>
             Fix {fixable} with agent
           </Button>
         )}
       </Row>
+      {notes > 0 && <Text muted>{`${notes} ${notes === 1 ? 'note' : 'notes'} in the review`}</Text>}
       {open.length > 0 && (
         <List label="Open findings">
           {open.map((f) => (

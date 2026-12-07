@@ -1,6 +1,6 @@
 // The whole loop against a real git repository in a temp folder; only the reviewer agent is faked.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -37,20 +37,30 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     { summary: 'Fixed.', groups: [], findings: [], previous: [{ id: 'F1', status: 'fixed', note: 'no division' }] }
   ]
   const prompts: string[] = []
+  let reviewerArgs: string[] = []
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd !== 'claude') return realRun(cmd, args, options)
     prompts.push(options?.input ?? '')
+    reviewerArgs = args
     return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(replies.shift()) }), stderr: '' }
   }
+  const launchEvent = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree' as const, command: 'claude', env: {} }
+  let duringLaunch: ReturnType<Awaited<ReturnType<typeof mountWorker>>['hooks']['fire']> | undefined
+  let hooked: Awaited<ReturnType<typeof mountWorker>> | undefined
   const host = mockHost({
+    settings: { model: 'opus', fixModel: 'sonnet' },
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
       'workspace.list': {
         workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }],
         truncated: false
       },
-      'agent.launch': { terminalId: 't1' },
+      // Orca runs the launch hook while the launch is in flight.
+      'agent.launch': () => {
+        duringLaunch = hooked?.hooks.fire('agent.launch.before', launchEvent)
+        return { terminalId: 't1' }
+      },
       'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'done', stateStartedAt: 0 }] },
       'editor.open': { opened: true },
       'statusBar.update': { ok: true },
@@ -58,7 +68,7 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     }
   })
   try {
-    const worker = await mountWorker(main, { host })
+    const worker = (hooked = await mountWorker(main, { host }))
 
     // Two presses at once start one reviewer.
     await Promise.all([worker.request('review.run', {}), worker.request('review.run', {})])
@@ -70,6 +80,10 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     assert.equal(review.state, 'ready')
     assert.deepEqual(review.groups.map((g) => g.hunks), [['h2'], ['h1']])
     assert.deepEqual(review.findings.map((f) => [f.id, f.line, f.status]), [['F1', 1, 'open']])
+    // What the panel gets must survive JSON as is: Orca refuses an answer with an undefined in it.
+    const state = await worker.request('review.state')
+    assert.deepEqual(state, JSON.parse(JSON.stringify(state)))
+    assert.equal(state.review?.findings.length, 1)
     // The review folder stays out of git status.
     assert.equal(execFileSync('git', ['status', '--porcelain', '.orca'], { cwd: dir }).toString(), '')
 
@@ -80,6 +94,15 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     assert.deepEqual(fixes.map((f) => f.status).sort(), ['fulfilled', 'rejected'])
     const launch = host.calls.find((c) => c.method === 'agent.launch')?.params as { prompt: string; agent: string }
     assert.equal(launch.agent, 'claude')
+    // The fixing agent got the plugin's model, and a launch that is not the plugin's gets nothing.
+    assert.deepEqual(await duringLaunch, {
+      kind: 'continue',
+      event: { ...launchEvent, env: { ANTHROPIC_MODEL: 'sonnet' } }
+    })
+    // The reviewer keeps its own model.
+    assert.equal(reviewerArgs[reviewerArgs.indexOf('--model') + 1], 'opus')
+    const other = await worker.hooks.fire('agent.launch.before', launchEvent)
+    assert.deepEqual(other, { kind: 'continue', event: launchEvent })
     assert.match(launch.prompt, /F1 \[bug\] b\.ts:1: Divides by zero/)
     assert.equal(read().findings[0]?.status, 'fixing')
 
@@ -105,8 +128,112 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     assert.match(prompts[1] ?? '', /<previous_findings>[\s\S]*"F1"/)
     // One round by default: nothing is left open, and no second agent starts.
     assert.equal(host.callsOf('agent.launch').length, 1)
+    // The re-check after a fix is narrowed to what changed; "Review again" reads the whole change.
+    assert.equal(prompts[1]?.includes('This is a re-check'), true)
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal(prompts[2]?.includes('This is a re-check'), false)
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a re-check that cannot start gives the findings back', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const reply = { summary: 's', groups: [], findings: [{ severity: 'bug', title: 't', detail: 'd', file: 'b.ts', line: 1 }] }
+  let asked = 0
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd !== 'claude') return realRun(cmd, args, options)
+    asked++
+    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
+  }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }],
+        truncated: false
+      },
+      'agent.launch': { terminalId: 't1' },
+      'agents.list': { agents: [] },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    await worker.request('review.fix', {})
+    // The agent reverts everything: the re-check has no diff to start on.
+    execFileSync('git', ['checkout', '-q', 'a.ts'], { cwd: dir })
+    rmSync(join(dir, 'b.ts'))
+    main.timing.settleMs = 40
+    const status = { workspaceId: 'x', workspaceListId: 'w1', paneKey: 'p', terminalId: 't1', receivedAt: 1 }
+    await worker.emit('agent.status.changed', { ...status, state: 'working' })
+    await worker.emit('agent.status.changed', { ...status, state: 'done' })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await main.settled()
+    const review = read()
+    assert.deepEqual([review.state, review.fix, review.findings[0]?.status], ['error', undefined, 'open'])
+    assert.match(review.error ?? '', /No changes against/)
+    assert.equal(asked, 1)
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a fix whose agent finished while the worker was down is re-checked on start', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const replies = [
+    { summary: 's', groups: [], findings: [{ severity: 'bug', title: 't', detail: 'd', file: 'b.ts', line: 1 }] },
+    { summary: 's', groups: [], findings: [], previous: [{ id: 'F1', status: 'fixed' }] }
+  ]
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) =>
+    cmd !== 'claude'
+      ? realRun(cmd, args, options)
+      : { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(replies.shift()) }), stderr: '' }
+  const host = () =>
+    mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+        'workspace.list': {
+          workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }],
+          truncated: false
+        },
+        'agent.launch': { terminalId: 't1' },
+        'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'done', stateStartedAt: 0 }] },
+        'editor.open': { opened: true },
+        'statusBar.update': { ok: true },
+        'notifications.show': { delivered: true }
+      }
+    })
+  try {
+    main.timing.settleMs = 40
+    const first = await mountWorker(main, { host: host() })
+    await first.request('review.run', {})
+    await main.settled()
+    await first.request('review.fix', {})
+    const status = { workspaceId: 'x', workspaceListId: 'w1', paneKey: 'p', terminalId: 't1', receivedAt: 1 }
+    await first.emit('agent.status.changed', { ...status, state: 'working' })
+    // The worker stops here, as it does when the plugin reloads: no "done" ever reaches it.
+    await first.deactivate()
+    assert.equal(read().fix?.working, true)
+
+    const second = await mountWorker(main, { host: host() })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    await main.settled()
+    const review = read()
+    assert.deepEqual([review.state, review.fix, review.findings[0]?.status], ['ready', undefined, 'fixed'])
+    await second.deactivate()
   } finally {
     exec.run = realRun
   }

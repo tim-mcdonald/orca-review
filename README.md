@@ -13,8 +13,11 @@ included, so it works the same for GitHub and GitLab repositories and needs no P
 - **Review tab** (a full-width editor tab): an overview of what the change does, the findings, and
   the diff as a guide (related hunks grouped across files, in reading order, each group explained)
   or by file. Findings also show under the line they are about.
-- **Findings** as bug, warning or info, sorted into Needs your attention, Agent is fixing, Fixed
-  and Dismissed.
+- **Progress**: while a review, a fix or a re-check runs, the tab shows what is running and for
+  how long, and the panel and status bar say the same.
+- **Findings** as bug, warning or info, sorted into Needs your attention, Agent is fixing, Notes,
+  Fixed and Dismissed. A review is clear when no bug or warning is open: info findings are notes,
+  shown in the tab but not counted.
 - **Fix with agent**: launches an agent in the workspace on one finding or on every open bug and
   warning. When the agent finishes, the change is reviewed again and each finding is marked fixed
   or left open. Fix rounds (Settings) lets that repeat on its own, up to 5 rounds.
@@ -44,6 +47,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    than 1,500 changed lines are listed but not shown.
 2. It asks Claude Code, headless, in the workspace: `claude -p` with only `Read`, `Grep` and
    `Glob`, no shell, no MCP servers, no hooks or project settings, no saved session.
+   The first review and every **Review again** are full reviews: the reviewer is asked to read
+   the changed files and their callers and to report every problem it can show with a failing
+   input.
 3. The reply is checked against the diff. The diff text, line numbers and counts always come from
    git. The agent only supplies the grouping, the explanations and the findings: unknown hunks are
    dropped, hunks it left out get a last group, and a finding keeps its line only if the diff
@@ -51,14 +57,22 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 4. The review is written to `.orca/review-loop/review.orcareview.json` in the workspace, which is
    added to `.git/info/exclude`. The review tab draws that file, and every button is a request to
    the worker.
-5. **Fix with agent** launches the agent you chose in Settings through Orca, as a normal agent
-   terminal with your usual permissions. The re-check starts once Orca has reported that agent
-   done for 15 seconds (it reports done for an instant while an agent starts and between steps).
-   If the worker restarts in that window, press **Review again**.
+5. The review that runs after a fix is a re-check. The reviewer is told which lines changed
+   since the last review and reads the whole function or block around each of them, since a fix
+   can uncover a second problem in the same place. It may raise something new elsewhere only
+   with a concrete failing input. **Review again** always reads the whole change. In every later
+   review, fixed and dismissed findings are sent as closed. A new finding with the file and title
+   of an existing one adds no second card, and a bug or warning that repeats a fixed finding
+   reopens it.
+6. **Fix with agent** launches the agent you chose in Settings through Orca, as a normal agent
+   terminal with your usual permissions. It is asked to fix the cause of each finding, not only
+   the reported input. The re-check starts once Orca has reported that agent done for 15 seconds
+   (it reports done for an instant while an agent starts and between steps).
 
 ## Settings
 
-Fixing agent (default `claude`), reviewer model, base branch, fix rounds, extra review
+Reviewer model, fixing agent (default `claude`), fixing model (when the fixing agent is Claude
+Code; empty uses the reviewer model), base branch, fix rounds, extra review
 instructions.
 
 ## Limits
@@ -70,6 +84,70 @@ instructions.
 - No posting to GitHub or GitLab, no review queue, no syntax highlighting, no move detection
   beyond git's rename detection.
 - Workspaces on SSH hosts or paired servers are refused.
+
+## Measuring the loop
+
+The aim is that one to three reviews with fixes end in a clean review, without hiding real
+problems to get there. Prompt changes are judged against a small benchmark, not by feel. The
+harness and its fixtures are not in this repository: the fixtures are code with deliberate bugs,
+which the plugin would flag whenever it reviews this repository itself.
+
+**Method**
+
+- **Fixtures**: two small projects, each a base commit plus a change with four seeded bugs: a
+  JavaScript shopping cart and a Python scheduling helper. Each has a manifest of its bugs, a
+  checker script for the correct behaviour, and a second list of real but less obvious problems
+  in the same code.
+- **One run is the real loop**: review, a headless fixer on every open bug and warning, re-check,
+  up to three reviews. It calls the plugin's own prompt and reply-checking code (`src/guide.ts`),
+  so a prompt change is exactly what gets measured.
+- **Pinned model**: reviewer and fixer run on Claude Sonnet at medium effort.
+- **Mechanical scoring**: a finding is matched to a seeded bug by file, place and key words. A
+  finding raised after the first review is classed as a missed seeded bug, a problem with the
+  fixer's own change, a repeat of an earlier finding, or a remark on unchanged code. Scoring
+  spends no model calls, so it can be rerun and tuned freely.
+
+**Results so far**
+
+"Before" is the first version of the prompts. "Latest" is the most recent measured run. A run is
+clean when no bug or warning is open.
+
+| | cart before | cart latest | sched before | sched latest |
+|---|---|---|---|---|
+| First review finds all 4 seeded bugs | 10/10 | 8/8 | 5/5 | 4/4 |
+| Clean after the first re-check | 6/10 | 8/8 | 1/5 | 2/4 |
+| Clean within 3 reviews | 9/10 | 8/8 | 5/5 | 3/4 |
+| Re-checks that raise a new bug or warning | 5/14 | 0/8 | 4/9 | 3/6 |
+| Checker passes on the final code | 10/10 | 8/8 | 5/5 | 4/4 |
+
+A review of these fixtures takes about 10 seconds and 6 cents.
+
+**What the numbers changed**
+
+- **Notes do not block a clean review.** 14 of the 23 findings raised after the first review were
+  info. They are now shown as notes and not counted.
+- **Closed findings stay closed.** Fixed and dismissed findings are sent to the reviewer as
+  closed, and an exact repeat adds no second card.
+- **The re-check looks at what the fix touched**, not at the whole change again.
+- **The fixer is asked to fix the cause.** Every cart run that was not clean after the first
+  re-check came from one incomplete fix. With the new fix prompt that happened in 0 of 8 runs.
+- **Tried and dropped**: a second pass of the first review, to find problems hidden behind the
+  first findings. It gave 2 useful findings in 12 runs, 4 unwanted cards and twice the cost.
+
+**What the numbers do not show**
+
+- The runs are few (4 to 10 per fixture) and both fixtures have shaped the prompts, so treat the
+  table as a best case.
+- The fixtures are small. The first review finds every seeded bug every time, so this says little
+  about what a review misses on a real change.
+- Less obvious problems in the same function as a seeded bug still tend to surface on a re-check
+  or not at all. The re-check now reads the whole function around a fix for that reason; that
+  change was made after the latest run and is not measured yet.
+- The headless fixer (file tools only, no shell) is not the same as an agent session in Orca.
+
+## Credits
+
+Icons are from [Lucide](https://lucide.dev) (ISC License).
 
 ## Develop
 

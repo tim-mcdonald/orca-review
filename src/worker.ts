@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
 import { askReviewer, collectDiff, hideReviewDir } from './git'
-import { applyReply, askPrompt, counts, fixPrompt, fixTargets, reviewPrompt } from './guide'
+import { applyReply, askPrompt, counts, fixPrompt, fixTargets, phaseOf, reviewPrompt } from './guide'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review } from './protocol'
 
 type Workspace = { id: string; name: string; path: string }
@@ -38,6 +38,8 @@ async function readSettings(orca: OrcaWorkerApi) {
   return {
     agent: text('agent') || 'claude',
     model: text('model'),
+    // Empty means the reviewer's model: one model set in Settings covers both.
+    fixModel: text('fixModel') || text('model'),
     baseBranch: text('baseBranch'),
     extraInstructions: text('extraInstructions'),
     fixRounds: typeof all.fixRounds === 'number' ? all.fixRounds : 1
@@ -115,7 +117,22 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
   if (running.has(ws.id) || starting.has(ws.id)) return
   starting.add(ws.id)
   try {
+    // A fresh review would drop the fix state and read half-edited code: the re-check runs when the agent is done.
+    if (fixRound === 0 && (await load(ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
     await start(orca, ws, fixRound)
+  } catch (e) {
+    // A re-check that never started cleared nothing: give the fix's findings back, or they stay
+    // "fixing" and every later fix is refused.
+    const now = fixRound > 0 ? await load(ws) : null
+    if (now?.fix)
+      await save(orca, ws, {
+        ...now,
+        state: 'error',
+        error: message(e),
+        fix: undefined,
+        findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
+      })
+    throw e
   } finally {
     starting.delete(ws.id)
   }
@@ -155,7 +172,13 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     try {
       const reply = await askReviewer(
         ws.path,
-        reviewPrompt(started, settings.extraInstructions),
+        // Narrowed only for the re-check after a fix, and only if the last review finished:
+        // "Review again" and a retry after a failure read the whole change.
+        reviewPrompt(
+          started,
+          settings.extraInstructions,
+          fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined
+        ),
         settings.model
       )
       // Read again: a finding may have been dismissed while the reviewer worked.
@@ -205,6 +228,33 @@ async function fix(
   }
 }
 
+/** The model for the agent launch in flight, read by the launch hook; empty when there is none. */
+let launchModel = ''
+
+/**
+ * Starts the agent from Settings in a workspace. Orca's launch takes no model, so for Claude Code
+ * the launch hook hands it the fixing model from Settings; with no model set it runs on Claude's own default.
+ * shortcut: other agents launch on their own default model, add their model env or flag when wanted.
+ */
+let launchQueue: Promise<unknown> = Promise.resolve()
+
+function launchAgent(orca: OrcaWorkerApi, ws: Workspace, prompt: string): Promise<{ terminalId: string }> {
+  // One launch at a time: launchModel is shared, so overlapping launches would clear each other's.
+  const launch = async (): Promise<{ terminalId: string }> => {
+    const { agent, fixModel } = await readSettings(orca)
+    // An environment value: nothing but the characters a model name has.
+    launchModel = agent === 'claude' && /^[\w.:[\]-]+$/.test(fixModel) ? fixModel : ''
+    try {
+      return await orca.host.call('agent.launch', { workspaceId: ws.id, agent, prompt })
+    } finally {
+      launchModel = ''
+    }
+  }
+  const result = launchQueue.then(launch, launch)
+  launchQueue = result.catch(() => undefined)
+  return result
+}
+
 async function launchFix(
   orca: OrcaWorkerApi,
   ws: Workspace,
@@ -216,18 +266,20 @@ async function launchFix(
   if (review.fix) throw new Error('An agent is already fixing findings here: review again when it is done')
   const targets = fixTargets(review, ids)
   if (targets.length === 0) throw new Error('No open findings to fix')
-  const { agent } = await readSettings(orca)
-  const { terminalId } = await orca.host.call('agent.launch', {
-    workspaceId: ws.id,
-    agent,
-    prompt: fixPrompt(review, targets)
-  })
+  const { terminalId } = await launchAgent(orca, ws, fixPrompt(review, targets))
   const fixing = new Set(targets.map((f) => f.id))
   await save(orca, ws, {
     ...review,
     findings: review.findings.map((f) => (fixing.has(f.id) ? { ...f, status: 'fixing' } : f)),
-    fix: { terminalId, ids: [...fixing], round, working: false }
+    fix: { terminalId, ids: [...fixing], round, working: false, startedAt: Date.now() }
   })
+  // The agent may have reported 'working' before the save above, when the status handler ignored it: catch up.
+  const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
+  if (agents.find((a) => a.terminalId === terminalId)?.state === 'working') {
+    const now = await load(ws)
+    if (now?.fix?.terminalId === terminalId && !now.fix.working)
+      await save(orca, ws, { ...now, fix: { ...now.fix, working: true } })
+  }
   return { terminalId }
 }
 
@@ -269,13 +321,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { ws, review } = await reviewOf(orca, workspaceId)
     const asked = String(question ?? '').trim().slice(0, 4000)
     if (!asked) throw new Error('Type a question first')
-    const { agent } = await readSettings(orca)
     // The finding and hunk are looked up here: the tab only names them.
     const prompt = askPrompt(review, asked, {
       finding: review.findings.find((f) => f.id === findingId),
       hunk: review.hunks.find((h) => h.id === hunkId)
     })
-    const { terminalId } = await orca.host.call('agent.launch', { workspaceId: ws.id, agent, prompt })
+    const { terminalId } = await launchAgent(orca, ws, prompt)
     await orca.host.call('terminal.focus', { terminalId }).catch(() => undefined)
     return { terminalId }
   })
@@ -304,13 +355,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspace: { id: ws.id, name: ws.name },
       review: r && {
         state: r.state,
-        error: r.error,
+        // Left out when there is none: Orca refuses an answer that holds an undefined.
+        ...(r.error ? { error: r.error } : {}),
         branch: r.branch,
         base: r.base,
         round: r.round,
         summary: r.summary,
         findings: r.findings,
-        fixing: Boolean(r.fix)
+        phase: phaseOf(r)
       }
     }
   })
@@ -326,6 +378,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `An agent is fixing the open findings in ${ws.name}. They are re-checked when it finishes.`
   })
 
+  // Only this plugin's own launches, and only while one is in flight: every other launch passes.
+  orca.hooks.on('agent.launch.before', (event, next) => {
+    if (launchModel && event.agent === 'claude')
+      return next({ ...event, env: { ...event.env, ANTHROPIC_MODEL: launchModel } })
+  })
+
   orca.events.on('workspace.changed', () => showStatus(orca))
   orca.events.on('agent.status.changed', async (e) => {
     if (!e.terminalId || !e.workspaceListId || (e.state !== 'working' && e.state !== 'done')) return
@@ -338,14 +396,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     clearTimeout(settling.get(ws.id))
     if (e.state === 'working') {
       if (!review.fix.working) await save(orca, ws, { ...review, fix: { ...review.fix, working: true } })
-    } else if (review.fix.working) {
-      const terminalId = e.terminalId
-      settling.set(
-        ws.id,
-        setTimeout(() => void recheck(ws, terminalId).catch((err: unknown) => orca.log(`re-check: ${message(err)}`)), timing.settleMs)
-      )
-    }
+    } else if (review.fix.working) settle(ws, e.terminalId)
   })
+
+  const settle = (ws: Workspace, terminalId: string): void => {
+    settling.set(
+      ws.id,
+      setTimeout(() => void recheck(ws, terminalId).catch((err: unknown) => orca.log(`re-check: ${message(err)}`)), timing.settleMs)
+    )
+  }
 
   const recheck = async (ws: Workspace, terminalId: string): Promise<void> => {
     const fix = (await load(ws))?.fix
@@ -364,6 +423,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         const r = (!w.hostId || w.hostId === 'local') && !running.has(w.id) ? await load(ws) : null
         if (r?.state === 'reviewing')
           await save(orca, ws, { ...r, state: 'error', error: 'The review was interrupted: review again' })
+        // The wait for a fixing agent to stay done was in memory too: take it up again, or a fix
+        // whose agent finished during the restart stays "fixing" for good.
+        else if (r?.fix?.working) settle(ws, r.fix.terminalId)
       }
     })
     .catch((e: unknown) => orca.log(`startup: ${message(e)}`))

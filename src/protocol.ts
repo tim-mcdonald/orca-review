@@ -7,6 +7,8 @@ export const REVIEW_FILE = `${REVIEW_DIR}/review.orcareview.json`
 
 export type Severity = 'bug' | 'warning' | 'info'
 export type FindingStatus = 'open' | 'fixing' | 'fixed' | 'dismissed'
+/** What is running for a review: the first read, the re-check after a fix, or the fixing agent. */
+export type Phase = 'reviewing' | 'rechecking' | 'starting' | 'fixing' | 'idle'
 
 /** `lines` keep git's prefix: ' ' context, '+' added, '-' removed. */
 export type Hunk = { id: string; file: string; oldStart: number; newStart: number; lines: string[] }
@@ -61,7 +63,7 @@ export type Review = {
   groups: Group[]
   findings: Finding[]
   /** The agent fixing findings now; cleared when it finishes and the re-check starts. */
-  fix?: { terminalId: string; ids: string[]; round: number; working: boolean }
+  fix?: { terminalId: string; ids: string[]; round: number; working: boolean; startedAt?: number }
   nextFinding: number
 }
 
@@ -69,7 +71,7 @@ export type Review = {
 export type PanelState = {
   workspace: { id: string; name: string } | null
   review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings'> & {
-    fixing: boolean
+    phase: Phase
   } | null
 }
 

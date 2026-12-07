@@ -119,12 +119,11 @@ export async function collectDiff(cwd: string, baseSetting: string): Promise<Col
     .slice(0, 200)
   for (const path of untracked) {
     // --no-index exits 1 when the files differ, which they always do here.
-    const r = await exec.run(
-      'git',
-      ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', path],
-      { cwd }
-    )
-    patch += r.stdout
+    // A file whose diff is too big or too slow is left out; it must not fail the whole review.
+    const r = await exec
+      .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', path], { cwd })
+      .catch(() => null)
+    if (r) patch += r.stdout
   }
   const dirty = (await git(cwd, 'status', '--porcelain')).trim() !== ''
   return { branch, base, baseSha, headSha, dirty, patch }

@@ -42,6 +42,7 @@
       { "id": "review", "text": "Review", "icon": "bug", "tooltip": "Review Loop: open this workspace's review", "command": "open" }
     ],
     "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
+    "hooks": [{ "event": "agent.launch.before" }],
     "settings": [
       {
         "key": "agent",
@@ -54,11 +55,20 @@
       {
         "key": "model",
         "title": "Reviewer model",
-        "description": "Passed to Claude Code as --model for reviews. Leave empty for its default.",
+        "description": "The Claude Code model that reviews (sonnet, opus, haiku or a full model id). Leave empty for Claude Code's default.",
         "type": "string",
         "default": "",
         "maxLength": 100,
         "placeholder": "Claude Code's default"
+      },
+      {
+        "key": "fixModel",
+        "title": "Fixing model",
+        "description": "The model for the fixing agent, which also answers questions, when that agent is Claude Code (sonnet, opus, haiku or a full model id). Leave empty to use the reviewer model. Other fixing agents use their own default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "Same as the reviewer model"
       },
       {
         "key": "baseBranch",
@@ -72,7 +82,7 @@
       {
         "key": "fixRounds",
         "title": "Fix rounds",
-        "description": "After you press Fix, how many rounds of fix then re-check may run on their own while bugs or warnings stay open.",
+        "description": "After you press Fix, how many rounds of fix then re-check may run on their own while bugs or warnings stay open. Later rounds start the agent with your usual permissions without asking again, and the findings come from the reviewed code, which can contain misleading text. Keep this at 1 unless you have checked the findings.",
         "type": "integer",
         "default": 1,
         "minimum": 1,

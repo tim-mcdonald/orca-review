@@ -10,7 +10,7 @@ const ready: PanelState = {
     base: 'origin/main',
     round: 1,
     summary: 'Adds a retry.',
-    fixing: false,
+    phase: 'idle',
     findings: [
       { id: 'F1', severity: 'bug', title: 'Retries forever', detail: '', file: 'a.ts', line: 3, status: 'open' },
       { id: 'F2', severity: 'info', title: 'Renamed helper', detail: '', file: 'b.ts', status: 'open' }
@@ -28,9 +28,11 @@ test('lists open findings and sends the fixable ones to an agent', async () => {
     }
   })
   const view = await mount(panel, { host })
-  assert.equal(view.find({ role: 'status' })?.text, '2 open')
+  // The info finding is a note: not counted as open, not listed, not sent to the agent.
+  assert.equal(view.find({ role: 'status' })?.text, '1 open')
   assert.ok(JSON.stringify(view.tree()).includes('Retries forever'))
-  // The info finding is listed but not counted as fixable.
+  assert.equal(JSON.stringify(view.tree()).includes('Renamed helper'), false)
+  assert.ok(JSON.stringify(view.tree()).includes('1 note in the review'))
   await view.press({ text: 'Fix 1 with agent' })
   assert.deepEqual(asked, ['fix'])
   assert.deepEqual(view.errors, [])
