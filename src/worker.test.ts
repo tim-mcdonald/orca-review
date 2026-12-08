@@ -492,24 +492,31 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
   const prompts: string[] = []
   let reviews = 0
   let verifications = 0
+  let trustedRuns = 0
+  let pauseReviews = false
+  let unpause: () => void = () => undefined
+  const trustedCommand = 'npm test -- --runInBand'
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd === 'git') return realRun(cmd, args, options)
-    if (cmd === '/bin/sh' && args[1] === 'npm test') {
+    if (cmd === '/bin/sh' && (args[1] === 'npm test' || args[1] === trustedCommand)) {
       verifications++
+      if (args[1] === trustedCommand) trustedRuns++
       return { code: 0, stdout: '12 tests passed', stderr: '' }
     }
     if (cmd !== 'claude') return NONE
     prompts.push(options?.input ?? '')
+    if (pauseReviews) await new Promise<void>((resolve) => (unpause = resolve))
     const first = reviews++ === 0
     const reply = first
       ? { summary: 'Adds b.', groups: [], findings: [{ severity: 'bug', title: 'Divides by zero', detail: 'Infinity', file: 'b.ts', line: 1 }] }
       : { summary: 'Updated.', groups: [], findings: [] }
     return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
   }
+  let settingValues: Record<string, unknown> = { verifyCommand: 'npm test', reviewOnSave: true }
   const host = mockHost({
-    settings: { verifyCommand: 'npm test', reviewOnSave: true },
     results: {
+      'settings.get': () => ({ settings: settingValues }),
       'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
       'editor.open': { opened: true },
@@ -533,11 +540,23 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     const remembered = Object.values(host.data().storage).flat().filter((m): m is Record<string, unknown> => typeof m === 'object' && m !== null)
     assert.equal(remembered.some((m) => m.title === 'Divides by zero'), true)
 
+    // Trusting a proof stores it for the repository and runs it now, without a new review.
+    await worker.request('review.enableVerification', { workspaceId: 'w1', command: trustedCommand })
+    await until(() => read().verification?.command === trustedCommand && read().verification?.status === 'passed')
+    assert.equal(trustedRuns, 1)
+    assert.equal(Object.values(host.data().storage).includes(trustedCommand), true)
+
+    // With no global command, the next review uses the repository's trusted proof.
+    settingValues = { reviewOnSave: true }
     writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
     await worker.request('review.run', {})
     await main.settled()
+    await until(() => read().round === 2 && read().verification?.status === 'passed')
     assert.match(prompts[1] ?? '', /<dismissed_patterns>[\s\S]*Divides by zero/)
-    assert.equal(read().round, 2)
+    assert.deepEqual([read().verification?.command, trustedRuns], [trustedCommand, 2])
+    assert.equal(read().verification?.source, 'repository')
+    await worker.request('review.disableVerification', { workspaceId: 'w1' })
+    assert.equal(Object.values(host.data().storage).includes(trustedCommand), false)
 
     const save = { workspaceId: 'w1', path: 'b.ts', languageId: 'typescript', text: 'export const b = 2\n' }
     await worker.hooks.fire('editor.save.before', save)
@@ -546,9 +565,25 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     assert.equal(prompts.length, 2)
     writeFileSync(join(dir, 'b.ts'), 'export const b = 3\n')
     await worker.hooks.fire('editor.save.before', { ...save, text: 'export const b = 3\n' })
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await until(() => prompts.length === 3)
     await main.settled()
     assert.equal(prompts.length, 3)
+
+    // A save while that review is busy does not start a second reviewer: it marks the result
+    // stale, and the replacement starts as soon as the first review lands.
+    const before = prompts.length
+    pauseReviews = true
+    await worker.request('review.run', {})
+    await until(() => prompts.length === before + 1)
+    writeFileSync(join(dir, 'b.ts'), 'export const b = 4\n')
+    await worker.hooks.fire('editor.save.before', { ...save, text: 'export const b = 4\n' })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(prompts.length, before + 1)
+    pauseReviews = false
+    unpause()
+    await until(() => prompts.length === before + 2)
+    await main.settled()
+    assert.equal(read().state, 'ready')
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {

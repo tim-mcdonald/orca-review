@@ -233,7 +233,13 @@ function verificationView(r: Review): HTMLElement | null {
               .filter(Boolean)
               .join(' · ')
           )
-        )
+        ),
+        v.source === 'repository' &&
+          button('Forget trusted proof', async () => {
+            await request('review.disableVerification', { workspaceId: r.workspaceId })
+            notice = 'Trusted proof forgotten for later reviews.'
+            good = true
+          }, 'outline proof-forget')
       )
     )
     if (output)
@@ -253,16 +259,20 @@ function verificationView(r: Review): HTMLElement | null {
         'proof-plan',
         '',
         el('span', 'label', 'Suggested proof'),
-        ...plan.map((step) =>
-          el(
+        el('p', 'proof-note', 'Reviewer suggestions are untrusted until you inspect them. Trusting one stores it for this repository and runs it on later reviews.'),
+        ...plan.map((step) => {
+          const command = step.command
+          return el(
             'div',
             'proof-step',
             '',
             el('strong', '', step.title),
-            step.command && el('code', '', step.command),
-            prose('', step.why)
+            command && el('code', '', command),
+            prose('', step.why),
+            command &&
+              button('Trust and run this proof', () => request('review.enableVerification', { workspaceId: r.workspaceId, command }), 'outline proof-run', 'arrow')
           )
-        )
+        })
       )
     )
   return section

@@ -42,6 +42,8 @@ export type VerificationRun = {
   exitCode?: number
   output?: string
   error?: string
+  /** Where the command came from; absent in review files written before trusted repository proofs. */
+  source?: 'setting' | 'repository'
 }
 
 export type Finding = {
@@ -147,6 +149,10 @@ declare module 'orca' {
       input: { workspaceId: string; id: string; status: 'open' | 'dismissed' }
       output: { ok: boolean }
     }
+    /** Trusts a proof command for this repository and runs it against the current review round. */
+    'review.enableVerification': { input: { workspaceId: string; command: string }; output: { ok: boolean } }
+    /** Forgets the repository-trusted proof command for later reviews. */
+    'review.disableVerification': { input: { workspaceId: string }; output: { ok: boolean } }
     /** Opens a changed file in Orca's own editor, at `line` when given. */
     'review.openFile': { input: { workspaceId: string; path: string; line?: number }; output: { ok: boolean } }
     /** Reads the pull request and HEAD again: state, checks, new commits, unresolved threads. */

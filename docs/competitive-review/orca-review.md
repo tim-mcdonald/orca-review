@@ -34,7 +34,7 @@ flowchart TD
 - Merge-risk assessment (`low`, `medium`, `high`, `critical`) with a concrete explanation.
 - Review-effort score from 1 to 5, telling the human how carefully to read instead of pretending the bot replaces judgment.
 - A proof plan: concrete commands and manual checks the reviewer recommends.
-- Objective verification evidence from a user-configured local command, with status, exit code, duration and output.
+- Objective verification evidence from a user-configured or explicitly trusted repository command, with status, exit code, duration and output. Reviewer-suggested commands are visible before the human trusts them; trusting one stores it only for that repository, with an in-review way to forget it again.
 - Base-branch `.reviewloop.md` instructions, so a reviewed branch cannot rewrite its own review policy.
 - Persistent dismissal memory scoped to the repository across worktrees, fed back as negative examples to later reviews.
 - Optional automatic re-review after explicit editor saves when the reviewed diff actually changed.

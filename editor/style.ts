@@ -112,7 +112,10 @@ button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: 
 .proof-step { display: grid; gap: 3px; padding: 8px 0; border-top: 1px solid ${BORDER}; }
 .proof-step:first-of-type { border-top: 0; }
 .proof-step code { justify-self: start; }
-.proof-step p { font-size: 12px; color: ${MUTED}; }
+.proof-step p, .proof-note { font-size: 12px; color: ${MUTED}; }
+.proof-note { margin: 0 0 6px; }
+.proof-step .proof-run { justify-self: start; margin-top: 4px; }
+.verify .proof-forget { margin-left: auto; flex: none; }
 
 summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; border-radius: calc(${RADIUS} - 2px); }
 summary::-webkit-details-marker { display: none; }

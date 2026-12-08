@@ -32,6 +32,12 @@ export const timing = { settleMs: 15_000, reviewDelayMs: 30_000 }
 const settling = new Map<string, ReturnType<typeof setTimeout>>()
 /** Debounced automatic reviews after explicit saves in Orca's editor. */
 const saved = new Map<string, ReturnType<typeof setTimeout>>()
+/** Save checks serialized by workspace: a slow diff read must not race the review it starts. */
+const saveChecks = new Map<string, Promise<void>>()
+/** Workspaces whose diff changed while a review or fix was too busy to restart it. */
+const stale = new Set<string>()
+/** The exact diff each running review is reading, so a save already inside it is not stale. */
+const inFlightDiff = new Map<string, string>()
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -81,11 +87,14 @@ async function load(ws: Workspace): Promise<Review | null> {
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
 
 /** Stable across worktrees of one repository on this computer; never derivable back to its path. */
-async function memoryKey(ws: Workspace): Promise<string> {
+async function repoHash(ws: Workspace): Promise<string> {
   const common = await commonGitDir(ws.path).catch(() => '')
   const id = common ? resolve(ws.path, common) : resolve(ws.path)
-  return `dismissed:${sha(id).slice(0, 24)}`
+  return sha(id).slice(0, 24)
 }
+
+const memoryKey = async (ws: Workspace): Promise<string> => `dismissed:${await repoHash(ws)}`
+const verifyKey = async (ws: Workspace): Promise<string> => `verify:${await repoHash(ws)}`
 
 function memoryValue(raw: unknown): DismissedPattern[] {
   if (!Array.isArray(raw)) return []
@@ -109,6 +118,11 @@ async function loadMemory(orca: OrcaWorkerApi, ws: Workspace): Promise<Dismissed
 
 async function saveMemory(orca: OrcaWorkerApi, ws: Workspace, memory: readonly DismissedPattern[]): Promise<void> {
   await orca.host.call('storage.set', { key: await memoryKey(ws), value: [...memory] })
+}
+
+async function loadVerifyCommand(orca: OrcaWorkerApi, ws: Workspace): Promise<string> {
+  const answer = await orca.host.call('storage.get', { key: await verifyKey(ws) }).catch(() => null)
+  return typeof answer?.value === 'string' ? answer.value.trim() : ''
 }
 
 async function save(orca: OrcaWorkerApi, ws: Workspace, review: Review): Promise<void> {
@@ -147,8 +161,8 @@ async function runVerification(orca: OrcaWorkerApi, ws: Workspace, run: Verifica
     next = { ...run, status: 'error', finishedAt: Date.now(), durationMs: Date.now() - started, error: message(e) }
   }
   const now = await load(ws)
-  // A newer review owns the file now: its own verification run will write there.
-  if (now?.round !== run.round) return
+  // A newer review or replacement run owns the file now.
+  if (now?.round !== run.round || now.verification?.startedAt !== run.startedAt || now.verification.command !== run.command) return
   await save(orca, ws, { ...now, verification: next })
 }
 
@@ -190,6 +204,7 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
     if (fixRound === 0 && (await load(ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
     await start(orca, ws, fixRound)
   } catch (e) {
+    inFlightDiff.delete(ws.id)
     // A re-check that never started cleared nothing: give the fix's findings back, or they stay
     // "fixing" and every later fix is refused.
     const now = fixRound > 0 ? await load(ws) : null
@@ -208,11 +223,18 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
 }
 
 async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Promise<void> {
+  // A full review reads the whole current diff; a narrowed fix re-check does not clear staleness.
+  if (fixRound === 0) stale.delete(ws.id)
   const settings = await readSettings(orca)
   const previous = await load(ws)
+  const storedVerifyCommand = await loadVerifyCommand(orca, ws)
+  const verifyCommand = settings.verifyCommand || storedVerifyCommand
+  const verifySource = settings.verifyCommand ? ('setting' as const) : ('repository' as const)
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
+  const diffId = `${sha(diff.patch)}:${diff.headSha}:${diff.baseSha}`
+  inFlightDiff.set(ws.id, diffId)
   const { files, hunks } = parseDiff(diff.patch)
   if (files.length === 0) throw new Error(`No changes against ${diff.base}`)
   // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
@@ -238,8 +260,8 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     hunks,
     groups: [],
     findings: carried?.findings ?? [],
-    ...(settings.verifyCommand
-      ? { verification: { round, command: settings.verifyCommand, status: 'running' as const, startedAt: Date.now() } }
+    ...(verifyCommand
+      ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now(), source: verifySource } }
       : {}),
     nextFinding: carried?.nextFinding ?? 1
   }
@@ -299,7 +321,12 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     ws.id,
     job()
       .catch((e: unknown) => orca.log(`review of ${ws.name}: ${message(e)}`))
-      .finally(() => running.delete(ws.id))
+      .finally(() => {
+        running.delete(ws.id)
+        inFlightDiff.delete(ws.id)
+        // A save during the review made its result stale before it landed: replace it now.
+        if (stale.delete(ws.id)) void run(orca, ws).catch((e: unknown) => orca.log(`stale review of ${ws.name}: ${message(e)}`))
+      })
   )
 }
 
@@ -404,12 +431,18 @@ async function reviewAfterSave(orca: OrcaWorkerApi, workspaceId: string): Promis
   if (!settings.reviewOnSave) return
   const ws = await workspaceOf(orca, workspaceId)
   const current = await load(ws)
-  if (!current || current.state !== 'ready' || current.fix) return
+  if (!current) return
   const diff = await collectDiff(ws.path, current.base)
   if (parseDiff(diff.patch).files.length === 0) return
+  const diffId = `${sha(diff.patch)}:${diff.headSha}:${diff.baseSha}`
   const moved = diff.headSha !== current.headSha || diff.baseSha !== current.baseSha
   const changed = sha(diff.patch) !== current.patchSha
-  if (moved || changed || !current.patchSha) await run(orca, ws)
+  if (!moved && !changed && current.patchSha) return
+  if (current.state !== 'ready' || current.fix || running.has(ws.id) || starting.has(ws.id)) {
+    if (inFlightDiff.get(ws.id) !== diffId) stale.add(ws.id)
+    return
+  }
+  await run(orca, ws)
 }
 
 function scheduleSavedReview(orca: OrcaWorkerApi, workspaceId: string): void {
@@ -418,7 +451,14 @@ function scheduleSavedReview(orca: OrcaWorkerApi, workspaceId: string): void {
     workspaceId,
     setTimeout(() => {
       saved.delete(workspaceId)
-      void reviewAfterSave(orca, workspaceId).catch((e: unknown) => orca.log(`review after save: ${message(e)}`))
+      const prior = saveChecks.get(workspaceId) ?? Promise.resolve()
+      const check = prior
+        .then(() => reviewAfterSave(orca, workspaceId))
+        .catch((e: unknown) => orca.log(`review after save: ${message(e)}`))
+      saveChecks.set(workspaceId, check)
+      void check.finally(() => {
+        if (saveChecks.get(workspaceId) === check) saveChecks.delete(workspaceId)
+      })
     }, timing.reviewDelayMs)
   )
 }
@@ -475,6 +515,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...review,
       findings: review.findings.map((f) => (f.id === id && f.status !== 'fixing' ? { ...f, status } : f))
     })
+    return { ok: true }
+  })
+
+  handle('review.enableVerification', async ({ workspaceId, command }) => {
+    const clean = command.trim()
+    if (!clean || clean.length > 500 || /[\r\n]/.test(clean)) throw new Error('Verification commands are one line of at most 500 characters')
+    const { ws, review } = await reviewOf(orca, workspaceId)
+    await orca.host.call('storage.set', { key: await verifyKey(ws), value: clean })
+    if (review.verification?.round === review.round && review.verification.command === clean && review.verification.status === 'running') return { ok: true }
+    const run: VerificationRun = { round: review.round, command: clean, status: 'running', startedAt: Date.now(), source: 'repository' }
+    const now = (await load(ws)) ?? review
+    await save(orca, ws, { ...now, verification: run })
+    void runVerification(orca, ws, run).catch((e: unknown) => orca.log(`verification in ${ws.name}: ${message(e)}`))
+    return { ok: true }
+  })
+  handle('review.disableVerification', async ({ workspaceId }) => {
+    const { ws } = await reviewOf(orca, workspaceId)
+    await orca.host.call('storage.delete', { key: await verifyKey(ws) })
     return { ok: true }
   })
   handle('review.openFile', async ({ workspaceId, path, line }) => {

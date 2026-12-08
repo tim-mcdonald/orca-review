@@ -36,7 +36,7 @@ Orca Review Loop is optimized for a **personal synchronous authoring loop**. The
 | Automatic incremental review | `reviewOnSave` watches explicit editor saves, debounces them and reviews only when the reviewed patch/base actually changed |
 | Risk/triage metadata | Reviewer now returns merge risk and a 1–5 human review-effort score rendered near the top of the review |
 | Memory/learning | Dismissed findings persist per repository across worktrees and are fed back as negative examples |
-| Actionable verification | User-configured verification command runs in the workspace; status, exit code, duration and output are persisted and rendered |
+| Actionable verification | User-configured verification commands run in the workspace; reviewer-suggested proof can be explicitly trusted per repository, then status, exit code, duration and output are persisted and rendered |
 | Repo-specific guidance | `.reviewloop.md` is read from the base branch, making review policy versioned but resistant to branch self-modification |
 | Proof-oriented review | Reviewer returns a proof plan; the fixing agent must report the narrowest test/typecheck/reproduction evidence it ran |
 
@@ -44,7 +44,7 @@ Orca Review Loop is optimized for a **personal synchronous authoring loop**. The
 
 1. **Zero-push feedback.** The fastest review is the one that happens before the PR exists. Hosted bots cannot review uncommitted truth without becoming a local agent.
 2. **Closed-loop repair in the real workspace.** Competitors can suggest patches; Orca can hand exact findings to a full workspace agent, wait for completion, and re-check the result.
-3. **Objective evidence beside model judgment.** A configured local command produces durable proof artifacts. This is stronger epistemically than another model saying “confidence: high”.
+3. **Objective evidence beside model judgment.** A trusted local command produces durable proof artifacts. This is stronger epistemically than another model saying “confidence: high”. Human approval is still required before a reviewer-suggested command becomes durable automation.
 4. **Diff-grounded output validation.** Git owns files, hunks and line numbers; the model can only organize and explain them. This prevents a common class of hallucinated inline review comments.
 5. **Human-gated publication.** PR approval/request-changes remains an explicit human decision, while local mechanical work is automated.
 6. **Policy security.** Review instructions are read from the base branch, preventing the change under review from weakening its own reviewer.

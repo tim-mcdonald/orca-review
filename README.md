@@ -24,8 +24,9 @@ Orca's Checks panel and pull request tab.
 - **Progress**: while a review, a fix or a re-check runs, the tab shows what is running and for
   how long, and the panel and status bar say the same.
 - **Decision and evidence**: each review opens with merge risk, the human review effort it still
-  needs, a proof plan, and the result of the verification command you configure: passed or failed,
-  exit code, duration and output.
+  needs, a proof plan, and objective proof: passed or failed, exit code, duration and output. A
+  proof command can be configured globally, or a reviewer-suggested command can be inspected and
+  trusted for one repository from the review tab, and forgotten there too.
 - **Findings** as bug, warning or info, sorted into Needs your attention, Agent is fixing, Notes,
   Fixed and Dismissed. A review is clear when no bug or warning is open: info findings are notes,
   shown in the tab but not counted.
@@ -99,8 +100,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 6. Repository instructions can live in `.reviewloop.md`. They are read from the base branch, not
    from the branch under review, so the change cannot rewrite its own review rules. Dismissed
    findings are kept in plugin storage under a hash of the repository's common git directory and
-   are shown to later reviews as rejection feedback. When `verifyCommand` is set, the command runs
-   in the workspace beside the review and its result is stored with the round it belongs to.
+   are shown to later reviews as rejection feedback. When `verifyCommand` is set, or a suggested
+   proof has been trusted for the repository, that command runs in the workspace beside the review
+   and its result is stored with the round it belongs to.
 7. **Fix with agent** launches the agent you chose in Settings through Orca, as a normal agent
    terminal with your usual permissions. It is asked to fix the cause of each finding, not only
    the reported input. The re-check starts once Orca has reported that agent done for 15 seconds
@@ -122,7 +124,8 @@ Reviewer model, fixing agent (default `claude`), fixing model (when the fixing a
 Code; empty uses the reviewer model), base branch, fix rounds, extra review instructions,
 verification command, and whether saving a file re-reviews a finished review when the diff changed.
 The verification command runs exactly as typed in every reviewed workspace, so set it to a command
-you already trust for the repositories you review.
+you already trust for the repositories you review. A repository-scoped command trusted from the
+review tab is used when the global command is empty.
 
 ## Limits
 
