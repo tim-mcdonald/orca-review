@@ -101,6 +101,7 @@ button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: 
 .verify { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
 .verify > .icon, .verify > .spin { margin-top: 3px; }
 .verify.passed > .icon { color: ${GREEN}; }
+.verify.warning > .icon { color: ${AMBER}; }
 .verify.failed > .icon, .verify.error > .icon { color: ${RED}; }
 .verify-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
 .verify-main strong { font-weight: 600; }
@@ -114,8 +115,7 @@ button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: 
 .proof-step code { justify-self: start; }
 .proof-step p, .proof-note { font-size: 12px; color: ${MUTED}; }
 .proof-note { margin: 0 0 6px; }
-.proof-step .proof-run { justify-self: start; margin-top: 4px; }
-.verify .proof-forget { margin-left: auto; flex: none; }
+.proof-body { padding-top: 8px; }
 
 summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; border-radius: calc(${RADIUS} - 2px); }
 summary::-webkit-details-marker { display: none; }

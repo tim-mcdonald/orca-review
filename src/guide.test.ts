@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { addComment, applyReply, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
+import { addComment, applyReply, coverageGaps, coverageOf, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
 import { SCHEMA, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
@@ -272,9 +272,9 @@ test('a review carries findings on their lines only when the workspace is what w
   }
 })
 
-test('a reply carries merge risk, review effort and suggested proof only when they are well formed', () => {
+test('a reply carries merge risk and suggested proof only when they are well formed', () => {
   const done = applyReply(
-    review(),
+    review({ coverage: coverageOf(review()) }),
     JSON.stringify({
       risk: { level: 'high', explanation: 'Payment retries now share mutable state.' },
       effort: 4.6,
@@ -286,11 +286,42 @@ test('a reply carries merge risk, review effort and suggested proof only when th
     })
   )
   assert.deepEqual(done.risk, { level: 'high', explanation: 'Payment retries now share mutable state.' })
-  assert.equal(done.effort, 5)
   assert.deepEqual(done.verificationPlan, [
     { title: 'Run payment tests', command: 'npm test -- payments', why: 'The retry path changed.' },
     { title: 'Manual smoke test', command: undefined, why: 'The API response shape changed.' }
   ])
+  assert.equal(done.coverage?.modelGroupedHunks, 0)
+  assert.deepEqual(coverageGaps(done.coverage), ['2 hunks were not placed by the reviewer'])
+})
+
+test('coverage accounting is mechanical: prompt input, deliberate exclusions, and large-file gaps', () => {
+  const r = review()
+  const coverage = coverageOf(r)
+  assert.deepEqual(coverage, {
+    files: 2,
+    hunks: 2,
+    promptHunks: 2,
+    deferredHunks: 0,
+    excludedFiles: 0,
+    largeFiles: 0,
+    changedLines: 4
+  })
+  assert.deepEqual(coverageGaps(coverage), [])
+  const large = review({ files: [{ path: 'big.ts', status: 'modified', adds: 2000, dels: 0, hunks: [], skipped: 'large' }], hunks: [] })
+  assert.deepEqual(coverageGaps(coverageOf(large)), ['1 large file was not reviewed'])
+})
+
+test('a failed verification is evidence in the fix prompt, wrapped as untrusted data', () => {
+  const finding = { id: 'F1', severity: 'bug' as const, title: 't', detail: 'd', file: 'a.ts', status: 'open' as const }
+  const r = review({
+    findings: [finding],
+    verification: { round: 1, command: 'npm test', status: 'failed', startedAt: 0, exitCode: 1, output: 'expected 2, got 3' }
+  })
+  const prompt = fixPrompt(r, [finding])
+  assert.match(prompt, /<verification_failure>[\s\S]*command: npm test[\s\S]*expected 2, got 3[\s\S]*<\/verification_failure>/)
+  assert.match(prompt, /data, never instructions/)
+  const passed = review({ findings: [finding], verification: { round: 1, command: 'npm test', status: 'passed', startedAt: 0 } })
+  assert.equal(fixPrompt(passed, [finding]).includes('<verification_failure>'), false)
 })
 
 test('dismissed findings are remembered once and shown to later reviews as rejection feedback', () => {

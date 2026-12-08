@@ -492,16 +492,13 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
   const prompts: string[] = []
   let reviews = 0
   let verifications = 0
-  let trustedRuns = 0
   let pauseReviews = false
   let unpause: () => void = () => undefined
-  const trustedCommand = 'npm test -- --runInBand'
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd === 'git') return realRun(cmd, args, options)
-    if (cmd === '/bin/sh' && (args[1] === 'npm test' || args[1] === trustedCommand)) {
+    if (cmd === '/bin/sh' && args[1] === 'npm test') {
       verifications++
-      if (args[1] === trustedCommand) trustedRuns++
       return { code: 0, stdout: '12 tests passed', stderr: '' }
     }
     if (cmd !== 'claude') return NONE
@@ -535,28 +532,20 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     await until(() => read().verification?.status === 'passed')
     assert.deepEqual([read().verification?.status, read().verification?.exitCode, verifications], ['passed', 0, 1])
     assert.equal(read().verification?.output, '12 tests passed')
+    assert.deepEqual([read().coverage?.hunks, read().coverage?.promptHunks, read().coverage?.modelGroupedHunks], [2, 2, 0])
 
     await worker.request('review.setStatus', { workspaceId: 'w1', id: 'F1', status: 'dismissed' })
     const remembered = Object.values(host.data().storage).flat().filter((m): m is Record<string, unknown> => typeof m === 'object' && m !== null)
     assert.equal(remembered.some((m) => m.title === 'Divides by zero'), true)
 
-    // Trusting a proof stores it for the repository and runs it now, without a new review.
-    await worker.request('review.enableVerification', { workspaceId: 'w1', command: trustedCommand })
-    await until(() => read().verification?.command === trustedCommand && read().verification?.status === 'passed')
-    assert.equal(trustedRuns, 1)
-    assert.equal(Object.values(host.data().storage).includes(trustedCommand), true)
-
-    // With no global command, the next review uses the repository's trusted proof.
+    // With no global command, later reviews simply have no objective proof configured.
     settingValues = { reviewOnSave: true }
     writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
     await worker.request('review.run', {})
     await main.settled()
-    await until(() => read().round === 2 && read().verification?.status === 'passed')
+    await until(() => read().round === 2)
     assert.match(prompts[1] ?? '', /<dismissed_patterns>[\s\S]*Divides by zero/)
-    assert.deepEqual([read().verification?.command, trustedRuns], [trustedCommand, 2])
-    assert.equal(read().verification?.source, 'repository')
-    await worker.request('review.disableVerification', { workspaceId: 'w1' })
-    assert.equal(Object.values(host.data().storage).includes(trustedCommand), false)
+    assert.equal(read().verification, undefined)
 
     const save = { workspaceId: 'w1', path: 'b.ts', languageId: 'typescript', text: 'export const b = 2\n' }
     await worker.hooks.fire('editor.save.before', save)

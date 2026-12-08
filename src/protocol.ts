@@ -29,6 +29,25 @@ export type Group = { title: string; explanation: string; hunks: string[] }
 
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical'
 export type Risk = { level: RiskLevel; explanation: string }
+/** Mechanical accounting of what the review input covered; it never trusts the model's self-report. */
+export type ReviewCoverage = {
+  /** Files in the diff, including skipped ones. */
+  files: number
+  /** Reviewable hunks after binary/lockfile/large-file exclusion. */
+  hunks: number
+  /** Hunks whose full text fit in the reviewer prompt. */
+  promptHunks: number
+  /** Hunks omitted from the prompt by the diff budget; the reviewer was told to read their files itself. */
+  deferredHunks: number
+  /** Binary and lockfile diffs intentionally excluded as review input. */
+  excludedFiles: number
+  /** Files skipped only because their diff is large: real review input the prompt did not cover. */
+  largeFiles: number
+  /** Changed lines across the diff. */
+  changedLines: number
+  /** Hunks the reviewer actually placed before missing ones were mechanically grouped; set after its reply. */
+  modelGroupedHunks?: number
+}
 /** A concrete check the reviewer believes would prove or disprove the change; it is advice, not evidence. */
 export type VerificationStep = { title: string; command?: string; why: string }
 /** The verification command's own result. Unlike the reviewer's opinion, this is objective evidence. */
@@ -42,8 +61,6 @@ export type VerificationRun = {
   exitCode?: number
   output?: string
   error?: string
-  /** Where the command came from; absent in review files written before trusted repository proofs. */
-  source?: 'setting' | 'repository'
 }
 
 export type Finding = {
@@ -112,9 +129,10 @@ export type Review = {
   /** The diff in reading order; every hunk is in exactly one group. */
   groups: Group[]
   findings: Finding[]
-  /** The reviewer's merge-risk judgment and reading-effort estimate, when it gave them. */
+  /** The reviewer's merge-risk judgment, when it gave one. */
   risk?: Risk
-  effort?: number
+  /** Mechanical coverage of the review input and output grouping. */
+  coverage?: ReviewCoverage
   /** What the reviewer thinks should be run or inspected before trusting the change. */
   verificationPlan?: VerificationStep[]
   /** The configured verification command's latest run for this review round. */
@@ -127,7 +145,7 @@ export type Review = {
 /** What the sidebar panel shows for the focused workspace. */
 export type PanelState = {
   workspace: { id: string; name: string } | null
-  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr' | 'verification'> & {
+  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr' | 'verification' | 'coverage'> & {
     phase: Phase
   } | null
 }
@@ -149,10 +167,6 @@ declare module 'orca' {
       input: { workspaceId: string; id: string; status: 'open' | 'dismissed' }
       output: { ok: boolean }
     }
-    /** Trusts a proof command for this repository and runs it against the current review round. */
-    'review.enableVerification': { input: { workspaceId: string; command: string }; output: { ok: boolean } }
-    /** Forgets the repository-trusted proof command for later reviews. */
-    'review.disableVerification': { input: { workspaceId: string }; output: { ok: boolean } }
     /** Opens a changed file in Orca's own editor, at `line` when given. */
     'review.openFile': { input: { workspaceId: string; path: string; line?: number }; output: { ok: boolean } }
     /** Reads the pull request and HEAD again: state, checks, new commits, unresolved threads. */

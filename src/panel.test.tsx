@@ -72,3 +72,26 @@ test('a failed verification is not hidden behind a clear review', async () => {
   assert.equal(view.find({ role: 'status' })?.text, 'Verification failed')
   await view.unmount()
 })
+
+test('incomplete coverage is not hidden behind a clear review', async () => {
+  const partial: PanelState = {
+    workspace: { id: 'w1', name: 'api' },
+    review: {
+      state: 'ready',
+      branch: 'feature',
+      base: 'origin/main',
+      round: 1,
+      summary: 'Adds a retry.',
+      phase: 'idle',
+      findings: [],
+      coverage: { files: 2, hunks: 4, promptHunks: 2, deferredHunks: 2, excludedFiles: 0, largeFiles: 0, changedLines: 50, modelGroupedHunks: 4 }
+    }
+  }
+  const host = mockHost({
+    capabilities: ['workspace:read'],
+    requests: { 'review.state': () => partial }
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.find({ role: 'status' })?.text, 'Partial review')
+  await view.unmount()
+})

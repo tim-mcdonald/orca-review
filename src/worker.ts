@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
 import { askReviewer, baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
-import { addComment, applyReply, askPrompt, counts, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
+import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
 import { loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
 
@@ -94,7 +94,6 @@ async function repoHash(ws: Workspace): Promise<string> {
 }
 
 const memoryKey = async (ws: Workspace): Promise<string> => `dismissed:${await repoHash(ws)}`
-const verifyKey = async (ws: Workspace): Promise<string> => `verify:${await repoHash(ws)}`
 
 function memoryValue(raw: unknown): DismissedPattern[] {
   if (!Array.isArray(raw)) return []
@@ -118,11 +117,6 @@ async function loadMemory(orca: OrcaWorkerApi, ws: Workspace): Promise<Dismissed
 
 async function saveMemory(orca: OrcaWorkerApi, ws: Workspace, memory: readonly DismissedPattern[]): Promise<void> {
   await orca.host.call('storage.set', { key: await memoryKey(ws), value: [...memory] })
-}
-
-async function loadVerifyCommand(orca: OrcaWorkerApi, ws: Workspace): Promise<string> {
-  const answer = await orca.host.call('storage.get', { key: await verifyKey(ws) }).catch(() => null)
-  return typeof answer?.value === 'string' ? answer.value.trim() : ''
 }
 
 async function save(orca: OrcaWorkerApi, ws: Workspace, review: Review): Promise<void> {
@@ -170,6 +164,7 @@ async function showStatus(orca: OrcaWorkerApi): Promise<void> {
   const ws = await workspaceOf(orca).catch(() => null)
   const review = ws && (await load(ws))
   const c = counts(review?.findings ?? [])
+  const gaps = coverageGaps(review?.coverage)
   const bar = !review
     ? ({ text: 'Review', tone: 'neutral' } as const)
     : review.state === 'reviewing'
@@ -184,9 +179,11 @@ async function showStatus(orca: OrcaWorkerApi): Promise<void> {
               ? ({ text: 'Verification failed', tone: 'danger' } as const)
               : c.warning > 0
                 ? ({ text: plural(c.warning, 'warning'), tone: 'warning' } as const)
-                : review.verification?.status === 'running'
-                  ? ({ text: 'Verifying', tone: 'accent' } as const)
-                  : ({ text: 'Review clear', tone: 'success' } as const)
+                : gaps.length > 0
+                  ? ({ text: 'Partial review', tone: 'warning' } as const)
+                  : review.verification?.status === 'running'
+                    ? ({ text: 'Verifying', tone: 'accent' } as const)
+                    : ({ text: 'Review clear', tone: 'success' } as const)
   await orca.host
     .call('statusBar.update', { id: 'review', ...bar })
     .catch((e: unknown) => orca.log(`status bar: ${message(e)}`))
@@ -227,9 +224,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   if (fixRound === 0) stale.delete(ws.id)
   const settings = await readSettings(orca)
   const previous = await load(ws)
-  const storedVerifyCommand = await loadVerifyCommand(orca, ws)
-  const verifyCommand = settings.verifyCommand || storedVerifyCommand
-  const verifySource = settings.verifyCommand ? ('setting' as const) : ('repository' as const)
+  const verifyCommand = settings.verifyCommand
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
@@ -240,6 +235,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
   const carried = previous?.branch === diff.branch ? previous : null
   const round = (carried?.round ?? 0) + 1
+  const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined)
   const fresh: Review = {
     schema: SCHEMA,
     workspaceId: ws.id,
@@ -260,8 +256,9 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     hunks,
     groups: [],
     findings: carried?.findings ?? [],
+    coverage,
     ...(verifyCommand
-      ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now(), source: verifySource } }
+      ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now() } }
       : {}),
     nextFinding: carried?.nextFinding ?? 1
   }
@@ -518,23 +515,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  handle('review.enableVerification', async ({ workspaceId, command }) => {
-    const clean = command.trim()
-    if (!clean || clean.length > 500 || /[\r\n]/.test(clean)) throw new Error('Verification commands are one line of at most 500 characters')
-    const { ws, review } = await reviewOf(orca, workspaceId)
-    await orca.host.call('storage.set', { key: await verifyKey(ws), value: clean })
-    if (review.verification?.round === review.round && review.verification.command === clean && review.verification.status === 'running') return { ok: true }
-    const run: VerificationRun = { round: review.round, command: clean, status: 'running', startedAt: Date.now(), source: 'repository' }
-    const now = (await load(ws)) ?? review
-    await save(orca, ws, { ...now, verification: run })
-    void runVerification(orca, ws, run).catch((e: unknown) => orca.log(`verification in ${ws.name}: ${message(e)}`))
-    return { ok: true }
-  })
-  handle('review.disableVerification', async ({ workspaceId }) => {
-    const { ws } = await reviewOf(orca, workspaceId)
-    await orca.host.call('storage.delete', { key: await verifyKey(ws) })
-    return { ok: true }
-  })
   handle('review.openFile', async ({ workspaceId, path, line }) => {
     const { ws, review } = await reviewOf(orca, workspaceId)
     // Only a file of the reviewed change, never a path the tab made up.
@@ -601,6 +581,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         findings: r.findings,
         ...(r.pr ? { pr: r.pr } : {}),
         ...(r.verification ? { verification: r.verification } : {}),
+        ...(r.coverage ? { coverage: r.coverage } : {}),
         phase: phaseOf(r)
       }
     }
