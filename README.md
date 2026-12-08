@@ -204,10 +204,6 @@ A review of these fixtures takes about 10 seconds and 6 cents.
   change was made after the latest run and is not measured yet.
 - The headless fixer (file tools only, no shell) is not the same as an agent session in Orca.
 
-## Competitive research
-
-The competitor UX/feature maps, this plugin's own map and the comparison that shaped the latest
-product pass are in [`docs/competitive-review`](docs/competitive-review/README.md).
 
 ## Credits
 
