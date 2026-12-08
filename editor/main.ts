@@ -201,6 +201,106 @@ function skeleton(): HTMLElement {
   return box
 }
 
+const VERIFY_LABEL = { running: 'Verification running', passed: 'Verification passed', failed: 'Verification failed', error: 'Verification error' } as const
+
+function verificationView(r: Review): HTMLElement | null {
+  const v = r.verification
+  const plan = r.verificationPlan ?? []
+  if (!v && plan.length === 0) return null
+  const section = el('section', 'decision', '', el('h2', '', 'Evidence'))
+  if (v) {
+    const output = v.output || v.error
+    section.append(
+      el(
+        'div',
+        `verify ${v.status}`,
+        '',
+        v.status === 'running' ? el('span', 'spin') : icon(v.status === 'passed' ? 'check' : 'warning'),
+        el(
+          'div',
+          'verify-main',
+          '',
+          el('strong', '', VERIFY_LABEL[v.status]),
+          el('code', '', v.command),
+          el(
+            'span',
+            'muted',
+            [
+              v.exitCode !== undefined ? `exit ${v.exitCode}` : '',
+              v.durationMs !== undefined ? `${(v.durationMs / 1000).toFixed(1)}s` : '',
+              v.status === 'running' ? 'running now' : ''
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          )
+        )
+      )
+    )
+    if (output)
+      section.append(
+        fold(
+          'verify-output',
+          `verify-output:${r.round}`,
+          [el('span', '', v.error ? 'Error' : 'Output')],
+          el('pre', 'output', output)
+        )
+      )
+  }
+  if (plan.length > 0)
+    section.append(
+      el(
+        'div',
+        'proof-plan',
+        '',
+        el('span', 'label', 'Suggested proof'),
+        ...plan.map((step) =>
+          el(
+            'div',
+            'proof-step',
+            '',
+            el('strong', '', step.title),
+            step.command && el('code', '', step.command),
+            prose('', step.why)
+          )
+        )
+      )
+    )
+  return section
+}
+
+function readinessView(r: Review): HTMLElement | null {
+  if (!r.risk && !r.effort) return null
+  return el(
+    'section',
+    'decision',
+    '',
+    el('h2', '', 'Decision'),
+    el(
+      'div',
+      'decision-grid',
+      '',
+      r.risk &&
+        el(
+          'div',
+          `risk ${r.risk.level}`,
+          '',
+          el('span', 'label', 'Merge risk'),
+          el('strong', '', r.risk.level),
+          r.risk.explanation && prose('', r.risk.explanation)
+        ),
+      r.effort !== undefined &&
+        el(
+          'div',
+          'risk effort',
+          '',
+          el('span', 'label', 'Review effort'),
+          el('strong', '', `${r.effort} of 5`),
+          el('p', 'muted', r.effort >= 4 ? 'Read closely; do not rely on skimming.' : r.effort >= 3 ? 'A careful read is warranted.' : 'A focused read should be enough.')
+        )
+    )
+  )
+}
+
 function findingsView(r: Review): HTMLElement {
   const open = r.findings.filter((f) => f.status === 'open')
   const count = (cls: string, n: number, label: string) => n > 0 && el('span', `chip ${cls}`, label === 'fixed' ? `${n} fixed` : plural(n, label))
@@ -470,7 +570,11 @@ function headerView(r: Review): HTMLElement {
       ? ['danger', 'Review failed']
       : fixable.length > 0
         ? ['warning', plural(fixable.length, 'open finding')]
-        : ['success', 'Clear']
+        : r.verification?.status === 'failed' || r.verification?.status === 'error'
+          ? ['danger', 'Verification failed']
+          : r.verification?.status === 'running'
+            ? ['accent', 'Verifying']
+            : ['success', 'Clear']
   const tab = (name: typeof layout, label: string) => {
     const b = button(label, () => void (layout = name), '')
     b.setAttribute('aria-pressed', String(layout === name))
@@ -527,6 +631,8 @@ function render(): void {
   const problem = notice || r.error
   // Commits landed after the review: its lines and findings are about older code.
   const moved = r.state !== 'reviewing' && !r.fix && r.headNow && r.headNow !== r.headSha
+  const readiness = readinessView(r)
+  const evidence = verificationView(r)
   root.replaceChildren(
     headerView(r),
     ...(problem ? [el('div', notice && good ? 'notice good' : 'notice', '', icon(notice && good ? 'check' : 'warning'), el('p', '', problem))] : []),
@@ -550,6 +656,8 @@ function render(): void {
       el('h2', '', 'Overview'),
       r.summary ? prose('', r.summary) : r.state === 'reviewing' ? skeleton() : el('p', 'muted', 'No summary.')
     ),
+    ...(readiness ? [readiness] : []),
+    ...(evidence ? [evidence] : []),
     findingsView(r),
     changesView(r)
   )

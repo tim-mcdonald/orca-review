@@ -1,0 +1,17 @@
+flowchart TD
+  A[Install CodeRabbit GitHub/GitLab app] --> B[Configure repository instructions and review profile]
+  B --> C[Author opens or updates a pull request]
+  C --> D[Forge webhook starts review]
+  D --> E[Collect diff, repository context, tool signals and prior learnings]
+  E --> F[Generate PR walkthrough and inline findings]
+  F --> G[Author reads comments or chats with CodeRabbit]
+  G --> H{Apply suggested change?}
+  H -- yes --> I[Commit suggestion or edit locally]
+  H -- no --> J[Reply, dismiss, or correct CodeRabbit]
+  I --> K[Push new commit]
+  J --> L[Feedback becomes repository learning]
+  K --> M[Incremental re-review of new commits]
+  L --> M
+  M --> N{Reviewer satisfied?}
+  N -- no --> G
+  N -- yes --> O[Human approval and merge]

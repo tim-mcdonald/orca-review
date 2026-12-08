@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { addComment, applyReply, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, reviewDraft, reviewPrompt } from './guide'
+import { addComment, applyReply, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
 import { SCHEMA, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
@@ -270,4 +270,41 @@ test('a review carries findings on their lines only when the workspace is what w
     assert.match(flat.body, /^`a\.ts:2`\n\n\*\*Bug: /)
     assert.match(flat.body, /`b\.ts:1`\n\nping @bob here$/)
   }
+})
+
+test('a reply carries merge risk, review effort and suggested proof only when they are well formed', () => {
+  const done = applyReply(
+    review(),
+    JSON.stringify({
+      risk: { level: 'high', explanation: 'Payment retries now share mutable state.' },
+      effort: 4.6,
+      verification: [
+        { title: 'Run payment tests', command: 'npm test -- payments', why: 'The retry path changed.' },
+        { title: 'Missing why', command: 'npm test' },
+        { title: 'Manual smoke test', command: '', why: 'The API response shape changed.' }
+      ]
+    })
+  )
+  assert.deepEqual(done.risk, { level: 'high', explanation: 'Payment retries now share mutable state.' })
+  assert.equal(done.effort, 5)
+  assert.deepEqual(done.verificationPlan, [
+    { title: 'Run payment tests', command: 'npm test -- payments', why: 'The retry path changed.' },
+    { title: 'Manual smoke test', command: undefined, why: 'The API response shape changed.' }
+  ])
+})
+
+test('dismissed findings are remembered once and shown to later reviews as rejection feedback', () => {
+  const finding = {
+    id: 'F1',
+    severity: 'warning' as const,
+    title: 'No retry!',
+    detail: 'A network call can fail.',
+    file: 'a.ts',
+    status: 'open' as const
+  }
+  const memory = rememberDismissed([], finding, 10)
+  assert.deepEqual(rememberDismissed(memory, { ...finding, title: 'no retry' }, 20).length, 1)
+  const prompt = reviewPrompt(review(), '', undefined, memory)
+  assert.match(prompt, /<dismissed_patterns>[\s\S]*No retry!/)
+  assert.match(prompt, /Do not raise the same finding again unless the failure scenario is materially different/)
 })

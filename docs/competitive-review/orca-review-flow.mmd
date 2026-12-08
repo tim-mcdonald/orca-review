@@ -1,0 +1,25 @@
+flowchart TD
+  A[Developer edits code in an Orca workspace] --> B[Save or press Review]
+  B --> C[Build diff against merge base, including untracked files]
+  C --> D[Read linked GitHub/GitLab pull request if present]
+  C --> E[Read .reviewloop.md from the base branch]
+  C --> F[Load persistent dismissed-finding memory]
+  D --> G[Launch read-only Claude reviewer]
+  E --> G
+  F --> G
+  C --> H[Run user-configured objective verification command]
+  G --> I[Validate every group, hunk, line and finding against git's diff]
+  H --> J[Write command status, exit code, duration and output]
+  I --> K[Full-width review editor: decision, evidence, findings and guided diff]
+  J --> K
+  K --> L{Human triage}
+  L -- dismiss --> M[Remember rejection across worktrees]
+  L -- ask --> N[Launch context-aware workspace agent]
+  L -- fix --> O[Launch fixing agent with exact findings]
+  O --> P[Agent finishes]
+  P --> Q[Narrowed re-check of changed blocks]
+  M --> Q
+  Q --> R{Open bugs or warnings and fix rounds remain?}
+  R -- yes --> O
+  R -- no --> S[Review clear or ready for human decision]
+  S --> T[Comment, approve, or request changes on PR]

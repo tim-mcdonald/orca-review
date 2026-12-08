@@ -63,14 +63,35 @@ export default function Panel() {
   const fixable = r ? fixTargets(r).length : 0
   const notes = all.length - fixable
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
+  const verification = r?.verification
   const busy = r && phaseText(r.phase, r.findings)
   return (
     <Stack gap="md">
       <Row justify="between">
         <Heading>{current.workspace.name}</Heading>
         {r?.state === 'ready' && (
-          <Badge tone={fixing > 0 ? 'accent' : open.length > 0 ? 'warning' : 'success'}>
-            {fixing > 0 ? `Fixing ${fixing}` : open.length > 0 ? `${open.length} open` : 'Clear'}
+          <Badge
+            tone={
+              fixing > 0
+                ? 'accent'
+                : open.length > 0
+                  ? 'warning'
+                  : verification?.status === 'failed' || verification?.status === 'error'
+                    ? 'danger'
+                    : verification?.status === 'running'
+                      ? 'accent'
+                      : 'success'
+            }
+          >
+            {fixing > 0
+              ? `Fixing ${fixing}`
+              : open.length > 0
+                ? `${open.length} open`
+                : verification?.status === 'failed' || verification?.status === 'error'
+                  ? 'Verification failed'
+                  : verification?.status === 'running'
+                    ? 'Verifying'
+                    : 'Clear'}
           </Badge>
         )}
       </Row>

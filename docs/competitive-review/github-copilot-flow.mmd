@@ -1,0 +1,14 @@
+flowchart TD
+  A[Open a pull request in GitHub] --> B{Copilot review configured?}
+  B -- automatic --> D[Copilot is requested automatically]
+  B -- manual --> C[Author or reviewer requests Copilot as a reviewer]
+  C --> D
+  D --> E[Analyze PR diff in GitHub context]
+  E --> F[Publish review comments and suggested changes]
+  F --> G[Author inspects each comment]
+  G --> H{Accept suggestion?}
+  H -- yes --> I[Apply suggestion through GitHub UI]
+  H -- no --> J[Edit manually or dismiss]
+  I --> K[Push or commit changes]
+  J --> K
+  K --> L[Request another review or merge]

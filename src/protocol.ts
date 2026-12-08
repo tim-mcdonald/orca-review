@@ -27,6 +27,23 @@ export type FileDiff = {
 
 export type Group = { title: string; explanation: string; hunks: string[] }
 
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical'
+export type Risk = { level: RiskLevel; explanation: string }
+/** A concrete check the reviewer believes would prove or disprove the change; it is advice, not evidence. */
+export type VerificationStep = { title: string; command?: string; why: string }
+/** The verification command's own result. Unlike the reviewer's opinion, this is objective evidence. */
+export type VerificationRun = {
+  round: number
+  command: string
+  status: 'running' | 'passed' | 'failed' | 'error'
+  startedAt: number
+  finishedAt?: number
+  durationMs?: number
+  exitCode?: number
+  output?: string
+  error?: string
+}
+
 export type Finding = {
   id: string
   severity: Severity
@@ -76,6 +93,8 @@ export type Review = {
   headSha: string
   /** Uncommitted changes were part of the diff. */
   dirty: boolean
+  /** A hash of the exact diff text, used to avoid re-reviewing a save that changed nothing. */
+  patchSha?: string
   /** The workspace's HEAD when last looked at: not `headSha` once commits landed after the review. */
   headNow?: string
   pr?: PullRequest
@@ -91,6 +110,13 @@ export type Review = {
   /** The diff in reading order; every hunk is in exactly one group. */
   groups: Group[]
   findings: Finding[]
+  /** The reviewer's merge-risk judgment and reading-effort estimate, when it gave them. */
+  risk?: Risk
+  effort?: number
+  /** What the reviewer thinks should be run or inspected before trusting the change. */
+  verificationPlan?: VerificationStep[]
+  /** The configured verification command's latest run for this review round. */
+  verification?: VerificationRun
   /** The agent fixing findings now; cleared when it finishes and the re-check starts. */
   fix?: { terminalId: string; ids: string[]; round: number; working: boolean; startedAt?: number }
   nextFinding: number
@@ -99,7 +125,7 @@ export type Review = {
 /** What the sidebar panel shows for the focused workspace. */
 export type PanelState = {
   workspace: { id: string; name: string } | null
-  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr'> & {
+  review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr' | 'verification'> & {
     phase: Phase
   } | null
 }

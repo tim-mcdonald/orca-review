@@ -49,3 +49,26 @@ test('offers a first review when the workspace has none', async () => {
   assert.equal(view.find({ text: 'Open review' }), null)
   await view.unmount()
 })
+
+test('a failed verification is not hidden behind a clear review', async () => {
+  const failed: PanelState = {
+    workspace: { id: 'w1', name: 'api' },
+    review: {
+      state: 'ready',
+      branch: 'feature',
+      base: 'origin/main',
+      round: 1,
+      summary: 'Adds a retry.',
+      phase: 'idle',
+      findings: [],
+      verification: { round: 1, command: 'npm test', status: 'failed', startedAt: 1, exitCode: 1 }
+    }
+  }
+  const host = mockHost({
+    capabilities: ['workspace:read'],
+    requests: { 'review.state': () => failed }
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.find({ role: 'status' })?.text, 'Verification failed')
+  await view.unmount()
+})

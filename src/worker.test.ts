@@ -485,3 +485,74 @@ test('reviews a GitLab merge request: threads, approval first, each finding as i
     exec.run = realRun
   }
 })
+
+test('runs objective verification, remembers dismissals, and keeps a ready review fresh on save', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const prompts: string[] = []
+  let reviews = 0
+  let verifications = 0
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd === '/bin/sh' && args[1] === 'npm test') {
+      verifications++
+      return { code: 0, stdout: '12 tests passed', stderr: '' }
+    }
+    if (cmd !== 'claude') return NONE
+    prompts.push(options?.input ?? '')
+    const first = reviews++ === 0
+    const reply = first
+      ? { summary: 'Adds b.', groups: [], findings: [{ severity: 'bug', title: 'Divides by zero', detail: 'Infinity', file: 'b.ts', line: 1 }] }
+      : { summary: 'Updated.', groups: [], findings: [] }
+    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
+  }
+  const host = mockHost({
+    settings: { verifyCommand: 'npm test', reviewOnSave: true },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  const until = async (ok: () => boolean): Promise<void> => {
+    for (let n = 0; n < 100 && !ok(); n++) await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  try {
+    main.timing.reviewDelayMs = 30
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    await until(() => read().verification?.status === 'passed')
+    assert.deepEqual([read().verification?.status, read().verification?.exitCode, verifications], ['passed', 0, 1])
+    assert.equal(read().verification?.output, '12 tests passed')
+
+    await worker.request('review.setStatus', { workspaceId: 'w1', id: 'F1', status: 'dismissed' })
+    const remembered = Object.values(host.data().storage).flat().filter((m): m is Record<string, unknown> => typeof m === 'object' && m !== null)
+    assert.equal(remembered.some((m) => m.title === 'Divides by zero'), true)
+
+    writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.match(prompts[1] ?? '', /<dismissed_patterns>[\s\S]*Divides by zero/)
+    assert.equal(read().round, 2)
+
+    const save = { workspaceId: 'w1', path: 'b.ts', languageId: 'typescript', text: 'export const b = 2\n' }
+    await worker.hooks.fire('editor.save.before', save)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    await main.settled()
+    assert.equal(prompts.length, 2)
+    writeFileSync(join(dir, 'b.ts'), 'export const b = 3\n')
+    await worker.hooks.fire('editor.save.before', { ...save, text: 'export const b = 3\n' })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await main.settled()
+    assert.equal(prompts.length, 3)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+    main.timing.reviewDelayMs = 30_000
+  }
+})
