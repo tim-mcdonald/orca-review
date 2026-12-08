@@ -15,6 +15,7 @@ type Workspace = { id: string; name: string; path: string }
 
 /** Reviews in flight, by workspace id. */
 const running = new Map<string, Promise<void>>()
+const verifying = new Map<string, Promise<void>>()
 /** Workspaces where a review or a fix is starting: taken before the first await, so two presses
  *  (a double click, or the panel and the tab) never start two reviewers or two fixing agents. */
 const starting = new Set<string>()
@@ -266,8 +267,15 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const started = found?.threads ? mergeThreads(fresh, found.threads) : fresh
   await hideReviewDir(ws.path).catch((e: unknown) => orca.log(`git exclude: ${message(e)}`))
   await save(orca, ws, started)
-  if (started.verification)
-    void runVerification(orca, ws, started.verification).catch((e: unknown) => orca.log(`verification in ${ws.name}: ${message(e)}`))
+  if (started.verification) {
+    const verification = runVerification(orca, ws, started.verification).catch((e: unknown) =>
+      orca.log(`verification in ${ws.name}: ${message(e)}`)
+    )
+    verifying.set(ws.id, verification)
+    void verification.finally(() => {
+      if (verifying.get(ws.id) === verification) verifying.delete(ws.id)
+    })
+  }
   // Repository instructions are read from the base branch: the change under review cannot rewrite its own review rules.
   const [memory, repoInstructions] = await Promise.all([
     loadMemory(orca, ws),
@@ -311,8 +319,19 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
       .call('notifications.show', { title: `Review of ${ws.name}`, body })
       .catch(() => undefined)
     // The loop: after a fix the person started, keep fixing while findings stay open, up to the cap.
-    if (done.state === 'ready' && fixRound > 0 && fixRound < settings.fixRounds && fixTargets(done).length > 0)
-      await fix(orca, ws, undefined, fixRound + 1)
+    // Objective proof lands before the next agent run, but a slow command must not keep this review busy.
+    if (done.state === 'ready' && fixRound > 0 && fixRound < settings.fixRounds) {
+      const continueFix = async (): Promise<void> => {
+        const latest = await load(ws)
+        if (!latest || latest.round !== done.round || latest.state !== 'ready' || latest.fix) return
+        if (fixTargets(latest).length > 0) await fix(orca, ws, undefined, fixRound + 1)
+      }
+      if (done.verification?.round === done.round && done.verification.status === 'running') {
+        const pending = verifying.get(ws.id)
+        if (pending) void pending.then(continueFix).catch((e: unknown) => orca.log(`automatic fix in ${ws.name}: ${message(e)}`))
+        else await continueFix()
+      } else if (fixTargets(done).length > 0) await fix(orca, ws, undefined, fixRound + 1)
+    }
   }
   running.set(
     ws.id,
