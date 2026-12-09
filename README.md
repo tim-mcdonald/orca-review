@@ -101,8 +101,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    to `.orca/review-loop/reviewer-prompt.md`, starts that agent through Orca with a short
    instruction prompt, waits for Orca to report it done, and reads the machine-readable answer
    from `.orca/review-loop/reviewer-reply.json`. This mode is universal but weaker: Orca's generic
-   launch API has no read-only or model parameter, so the agent runs with normal terminal
-   permissions and its own/default model. Use it only when you accept that trust level.
+   launch API has no read-only parameter, so the agent runs with normal terminal permissions.
+   Newer Orcas can carry the configured model and effort into that launch; older Orcas use the
+   agent's default. Use terminal mode only when you accept that trust level.
 
    The prompt, diff validation, findings, fixing and re-check loop are the same for every backend.
    The first review and every **Review again** are full reviews: the reviewer is asked to read
@@ -147,11 +148,14 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 
 Reviewer backend (`claude`, `pi`, `opencode`, `agy`/`antigravity`, `devin`, or
 `terminal:<any Orca agent>`; default `claude`), reviewer model in the direct CLI's own model
-syntax (ignored by terminal mode), fixing/ask agent (default `claude`), fixing model where the
-launch supports it (currently Claude Code and Devin; empty inherits the reviewer model only when
-reviewer and fixing agent are the same), base branch, fix rounds, extra review instructions, and
-verification command. The verification command runs exactly as typed in every
+syntax, reviewer effort, fixing/ask agent (default `claude`), fixing model and effort where the
+launch supports them (empty inherits the reviewer model only when reviewer and fixing agent are
+the same), base branch, fix rounds, extra review instructions, and verification command. The verification command runs exactly as typed in every
 reviewed workspace, so set it to a command you already trust for the repositories you review.
+
+When Orca exposes its agent catalog to plugins, the Review panel also has a collapsed **Agent
+preferences** picker with the installed agents, models and reasoning efforts Orca reports. Older
+Orcas keep the same text settings and the model fallbacks above.
 
 ## Limits
 

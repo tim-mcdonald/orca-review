@@ -55,7 +55,7 @@
       {
         "key": "reviewerAgent",
         "title": "Reviewer agent",
-        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and uses the agent's own/default model.",
+        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only. Newer Orcas can apply the configured model and effort to terminal agents.",
         "type": "string",
         "default": "claude",
         "maxLength": 40
@@ -63,20 +63,38 @@
       {
         "key": "model",
         "title": "Reviewer model",
-        "description": "The reviewer model, in the selected headless reviewer CLI's own syntax. Leave empty for that agent's default. Ignored in terminal:<agent> mode because Orca's generic launch API has no model parameter.",
+        "description": "The reviewer model, in the selected reviewer agent's syntax. Leave empty for that agent's default. In terminal:<agent> mode, newer Orcas apply it through Orca's launch preferences; older Orcas use the agent's default.",
         "type": "string",
         "default": "",
         "maxLength": 100,
         "placeholder": "Headless reviewer adapter model"
       },
       {
+        "key": "reviewerEffort",
+        "title": "Reviewer effort",
+        "description": "The reasoning effort for the reviewer model in terminal:<agent> mode when Orca supports launch-time effort. Leave empty for the model's default; headless reviewer adapters ignore it.",
+        "type": "string",
+        "default": "",
+        "maxLength": 40,
+        "placeholder": "Model's default"
+      },
+      {
         "key": "fixModel",
         "title": "Fixing model",
-        "description": "The model for the fixing/ask agent when Orca can carry it into that agent launch (currently Claude Code and Devin). Leave empty for the agent's default; when it is the same agent as the reviewer, the reviewer model carries over.",
+        "description": "The model for the fixing/ask agent. Newer Orcas apply it through Orca's launch preferences for supported agents; older Orcas can carry it only for Claude Code and Devin. Leave empty for the agent's default; when it is the same agent as the reviewer, the reviewer model carries over.",
         "type": "string",
         "default": "",
         "maxLength": 100,
         "placeholder": "Agent's default"
+      },
+      {
+        "key": "fixEffort",
+        "title": "Fixing effort",
+        "description": "The reasoning effort for the fixing/ask model when Orca supports launch-time effort. Leave empty for the model's default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 40,
+        "placeholder": "Model's default"
       },
       {
         "key": "baseBranch",

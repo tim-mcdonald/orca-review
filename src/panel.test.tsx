@@ -95,3 +95,64 @@ test('incomplete coverage is not hidden behind a clear review', async () => {
   assert.equal(view.find({ role: 'status' })?.text, 'Partial review')
   await view.unmount()
 })
+
+test('shows Orca agent, model, and effort choices when the host catalog is available', async () => {
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex', agent: 'codex' },
+    requests: {
+      'review.state': { workspace: { id: 'w1', name: 'api' }, review: null },
+      'review.agentOptions': {
+        supported: true,
+        agents: [
+          {
+            id: 'codex',
+            name: 'Codex',
+            default: false,
+            launch: { surfaces: ['terminal'], model: 'terminal', effort: true, modelCatalog: 'static' }
+          }
+        ],
+        models: {
+          codex: {
+            agent: 'codex',
+            status: 'listed',
+            models: [
+              {
+                id: 'gpt-5.2-codex',
+                label: 'GPT-5.2 Codex',
+                isDefault: true,
+                efforts: [{ value: 'high', label: 'High' }]
+              }
+            ],
+            truncated: false
+          }
+        }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+  const collapsible = view.find({ type: 'Collapsible', text: /Agent preferences/ })
+  assert.ok(collapsible, 'agent preferences are visible')
+  await view.toggle(collapsible)
+  assert.equal(view.valueOf({ type: 'Select', label: 'Reviewer' }), 'terminal:codex')
+  assert.equal(view.valueOf({ type: 'Select', label: 'Fixing agent' }), 'codex')
+  await view.select({ type: 'Select', label: 'Reviewer model' }, 'gpt-5.2-codex')
+  await view.select({ type: 'Select', label: 'Reviewer effort' }, 'high')
+  assert.equal(host.data().settings.model, 'gpt-5.2-codex')
+  assert.equal(host.data().settings.reviewerEffort, 'high')
+  await view.unmount()
+})
+
+test('hides the dynamic picker on older hosts', async () => {
+  const view = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'review.state': { workspace: { id: 'w1', name: 'api' }, review: null },
+        'review.agentOptions': { supported: false, agents: [], models: {} }
+      }
+    })
+  })
+  await view.settled()
+  assert.equal(view.find({ type: 'Collapsible', text: /Agent preferences/ }), null)
+  await view.unmount()
+})

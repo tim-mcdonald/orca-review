@@ -3,6 +3,7 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { launchAgentWithPreferences } from './agent-launch'
 import { REVIEW_DIR } from './protocol'
 
 export const TERMINAL_REVIEWER_PREFIX = 'terminal:'
@@ -40,7 +41,8 @@ export async function askOrcaTerminalReviewer(
   orca: OrcaWorkerApi,
   ws: { id: string; path: string },
   prompt: string,
-  agent: string
+  agent: string,
+  preferences: { model?: string; effort?: string } = {}
 ): Promise<string> {
   const dir = join(ws.path, REVIEW_DIR)
   const promptFile = join(ws.path, TERMINAL_REVIEWER_PROMPT)
@@ -49,10 +51,12 @@ export async function askOrcaTerminalReviewer(
   await rm(replyFile, { force: true })
   await writeFile(promptFile, prompt, 'utf8')
 
-  const { terminalId } = await orca.host.call('agent.launch', {
+  const { terminalId } = await launchAgentWithPreferences(orca, {
     workspaceId: ws.id,
     agent,
-    prompt: launchInstructions(agent)
+    prompt: launchInstructions(agent),
+    ...(preferences.model ? { model: preferences.model } : {}),
+    ...(preferences.effort ? { effort: preferences.effort } : {})
   })
   const deadline = Date.now() + terminalTiming.timeoutMs
   let doneSince = 0

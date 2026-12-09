@@ -1,0 +1,149 @@
+// Host API 1.11's agent catalog and launch preferences, behind explicit feature detection:
+// `agent.launch` itself is old, so its new optional model/effort fields cannot be feature-checked by name.
+import type { OrcaWorkerApi } from 'orca/worker'
+
+export type AgentCatalogEntry = {
+  id: string
+  name: string
+  default: boolean
+  launch: {
+    surfaces: ('chat' | 'terminal')[]
+    model: 'none' | 'terminal' | 'chat' | 'both'
+    effort: boolean
+    modelCatalog: 'none' | 'static' | 'dynamic'
+  }
+}
+
+export type AgentModelEntry = {
+  id: string
+  label: string
+  description?: string
+  isDefault: boolean
+  defaultEffort?: string
+  efforts: { value: string; label: string; description?: string }[]
+}
+
+export type AgentModels = {
+  agent: string
+  status: 'listed' | 'builtin' | 'listing'
+  models: AgentModelEntry[]
+  truncated: boolean
+}
+
+type AgentCatalogHost = {
+  has(method: string): boolean
+  call(method: string, params?: Record<string, unknown>): Promise<unknown>
+}
+
+const host = (orca: OrcaWorkerApi): AgentCatalogHost => orca.host as unknown as AgentCatalogHost
+
+/** These methods shipped with the same host API addition as `agent.launch`'s model/effort params. */
+export function hasAgentLaunchCatalog(orca: OrcaWorkerApi): boolean {
+  try {
+    return host(orca).has('agents.catalog') && host(orca).has('agents.models')
+  } catch {
+    return false
+  }
+}
+
+const record = (value: unknown): Record<string, unknown> | null =>
+  typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+export async function readAgentCatalog(
+  orca: OrcaWorkerApi,
+  workspaceId: string
+): Promise<AgentCatalogEntry[] | null> {
+  if (!hasAgentLaunchCatalog(orca)) return null
+  const answer = record(await host(orca).call('agents.catalog', { workspaceId }))
+  return (Array.isArray(answer?.agents) ? answer.agents : []).flatMap((row) => {
+    const value = record(row)
+    const launch = record(value?.launch)
+    const id = text(value?.id)
+    if (!value || !id || !launch) return []
+    return [
+      {
+        id,
+        name: text(value.name) || id,
+        default: value.default === true,
+        launch: {
+          surfaces: (Array.isArray(launch.surfaces) ? launch.surfaces : []).filter(
+            (surface): surface is 'chat' | 'terminal' => surface === 'chat' || surface === 'terminal'
+          ),
+          model:
+            launch.model === 'terminal' || launch.model === 'chat' || launch.model === 'both'
+              ? launch.model
+              : 'none',
+          effort: launch.effort === true,
+          modelCatalog:
+            launch.modelCatalog === 'static' || launch.modelCatalog === 'dynamic'
+              ? launch.modelCatalog
+              : 'none'
+        }
+      }
+    ]
+  })
+}
+
+export async function readAgentModels(
+  orca: OrcaWorkerApi,
+  workspaceId: string,
+  agent: string
+): Promise<AgentModels | null> {
+  if (!hasAgentLaunchCatalog(orca)) return null
+  const answer = record(await host(orca).call('agents.models', { workspaceId, agent, surface: 'terminal' }))
+  const status = answer?.status
+  return {
+    agent,
+    status: status === 'listed' || status === 'listing' ? status : 'builtin',
+    models: (Array.isArray(answer?.models) ? answer.models : []).flatMap((row) => {
+      const value = record(row)
+      const id = text(value?.id)
+      if (!value || !id) return []
+      return [
+        {
+          id,
+          label: text(value.label) || id,
+          ...(text(value.description) ? { description: text(value.description) } : {}),
+          isDefault: value.isDefault === true,
+          ...(text(value.defaultEffort) ? { defaultEffort: text(value.defaultEffort) } : {}),
+          efforts: (Array.isArray(value.efforts) ? value.efforts : []).flatMap((effortRow) => {
+            const effort = record(effortRow)
+            const effortValue = text(effort?.value)
+            if (!effort) return []
+            return effortValue
+              ? [
+                  {
+                    value: effortValue,
+                    label: text(effort.label) || effortValue,
+                    ...(text(effort.description) ? { description: text(effort.description) } : {})
+                  }
+                ]
+              : []
+          })
+        }
+      ]
+    }),
+    truncated: answer?.truncated === true
+  }
+}
+
+/** Launches through Orca, using host-managed model/effort preferences only when the host advertises that API. */
+export async function launchAgentWithPreferences(
+  orca: OrcaWorkerApi,
+  params: { workspaceId: string; agent: string; prompt?: string; model?: string; effort?: string }
+): Promise<{ terminalId: string }> {
+  const supported = hasAgentLaunchCatalog(orca)
+  let model = params.model
+  if (supported && !model && params.effort) {
+    const models = await readAgentModels(orca, params.workspaceId, params.agent).catch(() => null)
+    model = (models?.models.find((row) => row.isDefault) ?? models?.models[0])?.id
+  }
+  const result = await host(orca).call('agent.launch', {
+    workspaceId: params.workspaceId,
+    agent: params.agent,
+    ...(params.prompt ? { prompt: params.prompt } : {}),
+    ...(supported && model ? { model, ...(params.effort ? { effort: params.effort } : {}) } : {})
+  })
+  return { terminalId: text(record(result)?.terminalId) }
+}

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
 import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
+import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
 import { askReviewer } from './reviewer'
 import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
@@ -43,12 +44,15 @@ async function readSettings(orca: OrcaWorkerApi) {
   const agent = text('agent') || 'claude'
   const reviewerAgent = text('reviewerAgent') || 'claude'
   const model = text('model')
+  const reviewerLaunchAgent = terminalReviewerAgent(reviewerAgent) ?? (reviewerAgent === 'agy' ? 'antigravity' : reviewerAgent)
   return {
     agent,
     reviewerAgent,
     model,
     // Model syntax is agent-specific, so the reviewer model carries over only for the same agent.
-    fixModel: text('fixModel') || (agent === reviewerAgent ? model : ''),
+    fixModel: text('fixModel') || (agent === reviewerLaunchAgent ? model : ''),
+    reviewerEffort: text('reviewerEffort'),
+    fixEffort: text('fixEffort'),
     baseBranch: text('baseBranch'),
     extraInstructions: text('extraInstructions'),
     fixRounds: typeof all.fixRounds === 'number' ? all.fixRounds : 1,
@@ -287,7 +291,10 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
       )
       const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
       const reply = terminalAgent
-        ? await askOrcaTerminalReviewer(orca, ws, prompt, terminalAgent)
+        ? await askOrcaTerminalReviewer(orca, ws, prompt, terminalAgent, {
+            model: settings.model,
+            effort: settings.reviewerEffort
+          })
         : await askReviewer(ws.path, prompt, settings.model, settings.reviewerAgent)
       // Read again: a finding may have been dismissed while the reviewer worked.
       done = { ...applyReply((await load(ws)) ?? started, reply), state: 'ready' }
@@ -359,20 +366,29 @@ const LAUNCH_MODEL_ENV: Record<string, string> = {
 let launchModel: { agent: string; env: Record<string, string> } | null = null
 
 /**
- * Starts the agent from Settings in a workspace. The launch itself is Orca's agent abstraction;
- * model selection is an optional per-agent capability because Orca's plugin launch API has no model.
+ * Starts the agent from Settings in a workspace. Newer Orcas carry model/effort directly;
+ * the environment hook remains the fallback on older hosts for the few agents with a safe model variable.
  */
 let launchQueue: Promise<unknown> = Promise.resolve()
 
 function launchAgent(orca: OrcaWorkerApi, ws: Workspace, prompt: string): Promise<{ terminalId: string }> {
   // One launch at a time: launchModel is shared, so overlapping launches would clear each other's.
   const launch = async (): Promise<{ terminalId: string }> => {
-    const { agent, fixModel } = await readSettings(orca)
+    const { agent, fixModel, fixEffort } = await readSettings(orca)
     const variable = LAUNCH_MODEL_ENV[agent]
+    const hostPreferences = hasAgentLaunchCatalog(orca)
     launchModel =
-      variable && /^[\w.:[\]-]+$/.test(fixModel) ? { agent, env: { [variable]: fixModel } } : null
+      !hostPreferences && variable && /^[\w.:[\]-]+$/.test(fixModel)
+        ? { agent, env: { [variable]: fixModel } }
+        : null
     try {
-      return await orca.host.call('agent.launch', { workspaceId: ws.id, agent, prompt })
+      return await launchAgentWithPreferences(orca, {
+        workspaceId: ws.id,
+        agent,
+        prompt,
+        ...(fixModel ? { model: fixModel } : {}),
+        ...(fixEffort ? { effort: fixEffort } : {})
+      })
     } finally {
       launchModel = null
     }
@@ -539,6 +555,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (sent.error) throw new Error(sent.error)
     return { url: sent.url, inline: sent.inline.length }
   })
+  handle('review.agentOptions', async ({ workspaceId, agents: wanted }) => {
+    const ws = await workspaceOf(orca, workspaceId)
+    if (!hasAgentLaunchCatalog(orca)) return { supported: false, agents: [], models: {} }
+    const agents = (await readAgentCatalog(orca, ws.id)) ?? []
+    const names = [...new Set((Array.isArray(wanted) ? wanted : []).filter((a): a is string => typeof a === 'string' && a.length > 0))]
+    const rows = await Promise.all(
+      names.map(async (agent) => [agent, await readAgentModels(orca, ws.id, agent).catch(() => null)] as const)
+    )
+    return { supported: true, agents, models: Object.fromEntries(rows.flatMap(([agent, models]) => (models ? [[agent, models]] : []))) }
+  })
+
   handle('review.state', async (): Promise<PanelState> => {
     const ws = await workspaceOf(orca).catch(() => null)
     if (!ws) return { workspace: null, review: null }

@@ -1,5 +1,7 @@
 // The review file's shape and the panel/editor <-> worker contract, read by every surface.
 
+import type { AgentCatalogEntry, AgentModels } from './agent-launch'
+
 export const SCHEMA = 'review-loop/v1'
 /** Inside the workspace so `editor.open` can show it; under `.orca/`, which Orca's dev watcher skips. */
 export const REVIEW_DIR = '.orca/review-loop'
@@ -140,6 +142,15 @@ export type Review = {
   nextFinding: number
 }
 
+
+/** Agent/model choices Orca's host API can offer for one workspace; unsupported on older Orcas. */
+export type AgentOptions = {
+  supported: boolean
+  agents: AgentCatalogEntry[]
+  /** Model catalogs by requested agent id. */
+  models: Record<string, AgentModels>
+}
+
 /** What the sidebar panel shows for the focused workspace. */
 export type PanelState = {
   workspace: { id: string; name: string } | null
@@ -181,6 +192,11 @@ declare module 'orca' {
     }
     /** Shows or hides Orca's own Checks panel. */
     'review.checks': { output: { ok: boolean } }
+    /** Reads Orca's installed-agent catalog and model choices for launch preference pickers. */
+    'review.agentOptions': {
+      input: { workspaceId: string; agents?: string[] }
+      output: AgentOptions
+    }
     'review.state': { output: PanelState }
   }
   interface PluginPanelEvents {

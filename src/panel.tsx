@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Callout,
+  Collapsible,
   EmptyState,
   Heading,
   List,
@@ -12,24 +13,92 @@ import {
   plugin,
   read,
   Row,
+  Select,
   set,
+  settings,
   Spinner,
   Stack,
   Text,
   type PanelContext
 } from 'orca'
 import { coverageGaps, fixTargets, phaseText, prText } from './guide'
-import type { Finding, PanelState } from './protocol'
+import type { AgentOptions, Finding, PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
 const failure = atom('')
+const agentOptions = atom<AgentOptions | null>(null)
+const preferences = atom<Record<string, string>>({})
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+let optionsGeneration = 0
+
+const DIRECT_REVIEWERS: readonly { value: string; label: string }[] = [
+  { value: 'claude', label: 'Claude (read-only)' },
+  { value: 'pi', label: 'Pi (read-only)' },
+  { value: 'opencode', label: 'OpenCode (read-only)' },
+  { value: 'agy', label: 'Antigravity (read-only)' },
+  { value: 'devin', label: 'Devin (read-only)' }
+]
+
+const backendAgent = (reviewer: string): string =>
+  reviewer.startsWith('terminal:') ? reviewer.slice('terminal:'.length) : reviewer === 'agy' ? 'antigravity' : reviewer
+
+const backendAgents = (reviewer: string): string[] => {
+  const backend = backendAgent(reviewer)
+  // The direct adapter runs the `opencode` command, which either Orca agent id can represent.
+  return backend === 'opencode' ? ['opencode', 'opencode2'] : [backend]
+}
+
+async function refreshAgents(workspaceId: string | null): Promise<void> {
+  const generation = ++optionsGeneration
+  if (!workspaceId) {
+    set(agentOptions, null)
+    return
+  }
+  try {
+    const all = await settings.get()
+    const value = (key: string, fallback = ''): string => (typeof all[key] === 'string' ? all[key].trim() : fallback)
+    const reviewerAgent = value('reviewerAgent', 'claude') || 'claude'
+    const fixingAgent = value('agent', 'claude') || 'claude'
+    const values = {
+      reviewerAgent,
+      agent: fixingAgent,
+      model: value('model'),
+      reviewerEffort: value('reviewerEffort'),
+      fixModel: value('fixModel'),
+      fixEffort: value('fixEffort')
+    }
+    const answer = await plugin.request('review.agentOptions', {
+      workspaceId,
+      agents: [...new Set([...backendAgents(reviewerAgent), fixingAgent])]
+    })
+    if (generation === optionsGeneration) {
+      set(preferences, values)
+      set(agentOptions, answer)
+    }
+  } catch {
+    if (generation === optionsGeneration) set(agentOptions, { supported: false, agents: [], models: {} })
+  }
+}
+
 const refresh = (): Promise<void> =>
   plugin.request('review.state').then(
-    (answer) => set(state, answer),
+    (answer) => {
+      set(state, answer)
+      void refreshAgents(answer.workspace?.id ?? null)
+    },
     (e: unknown) => set(failure, message(e))
   )
+
+async function choose(key: string, value: string): Promise<void> {
+  set(failure, '')
+  try {
+    await settings.set(key, value)
+  } catch (e) {
+    set(failure, message(e))
+  }
+  await refresh()
+}
 
 async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<void> {
   set(failure, '')
@@ -42,9 +111,43 @@ async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<v
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('review.changed', refresh), on('workspace.changed', refresh))
+  ctx.subscriptions.push(plugin.on('review.changed', refresh), on('workspace.changed', refresh), settings.onDidChange(refresh))
   void refresh()
 }
+
+
+const DEFAULT_CHOICE = '__default'
+const withCurrent = (
+  options: readonly { value: string; label: string; disabled?: boolean }[],
+  current: string
+): { value: string; label: string; disabled?: boolean }[] =>
+  current && !options.some((option) => option.value === current)
+    ? [...options, { value: current, label: current }]
+    : [...options]
+
+function modelChoices(models: readonly { id: string; label: string }[], current: string) {
+  return withCurrent(
+    [
+      { value: DEFAULT_CHOICE, label: 'Agent default' },
+      ...models.map((model) => ({ value: model.id, label: model.label }))
+    ],
+    current
+  )
+}
+
+function effortChoices(
+  models: readonly { id: string; isDefault: boolean; efforts: readonly { value: string; label: string }[] }[],
+  model: string,
+  current: string
+) {
+  const chosen = models.find((row) => row.id === model) ?? models.find((row) => row.isDefault) ?? models[0]
+  return withCurrent(
+    [{ value: DEFAULT_CHOICE, label: "Model's default" }, ...(chosen?.efforts ?? []).map((effort) => ({ value: effort.value, label: effort.label }))],
+    current
+  )
+}
+
+const pickValue = (value: string): string => (value === DEFAULT_CHOICE ? '' : value)
 
 const ICON = { bug: 'bug', warning: 'warning', info: 'info' } as const
 const where = (f: Finding): string => `${f.severity}, ${f.file}${f.line ? `:${f.line}` : ''}`
@@ -52,6 +155,8 @@ const where = (f: Finding): string => `${f.severity}, ${f.file}${f.line ? `:${f.
 export default function Panel() {
   const current = read(state)
   const error = read(failure)
+  const catalog = read(agentOptions)
+  const prefs = read(preferences)
   if (!current) return error ? <Callout tone="danger">{error}</Callout> : <Spinner label="Loading the review" />
   if (!current.workspace)
     return <EmptyState icon="bug" title="No workspace" description="Focus a workspace to review its changes." />
@@ -66,6 +171,29 @@ export default function Panel() {
   const verification = r?.verification
   const gaps = coverageGaps(r?.coverage)
   const busy = r && phaseText(r.phase, r.findings)
+  const reviewer = prefs.reviewerAgent || 'claude'
+  const fixingAgent = prefs.agent || 'claude'
+  const terminalReviewer = reviewer.startsWith('terminal:')
+  const reviewerBackend = backendAgent(reviewer)
+  const catalogAgents = catalog?.supported ? catalog.agents : []
+  const reviewerModelAgent = backendAgents(reviewer).find((agent) => catalog?.models[agent]) ?? reviewerBackend
+  const reviewerModels = catalog?.models[reviewerModelAgent]?.models ?? []
+  const fixingModels = catalog?.models[fixingAgent]?.models ?? []
+  const reviewerOptions = withCurrent(
+    [
+      ...DIRECT_REVIEWERS,
+      ...catalogAgents.map((agent) => ({ value: `terminal:${agent.id}`, label: `${agent.name} (terminal)` }))
+    ],
+    reviewer
+  )
+  const fixingOptions = withCurrent(
+    catalogAgents.map((agent) => ({ value: agent.id, label: agent.name })),
+    fixingAgent
+  )
+  const reviewerModelOptions = modelChoices(reviewerModels, prefs.model ?? '')
+  const reviewerEffortOptions = terminalReviewer ? effortChoices(reviewerModels, prefs.model ?? '', prefs.reviewerEffort ?? '') : []
+  const fixingModelOptions = modelChoices(fixingModels, prefs.fixModel ?? '')
+  const fixingEffortOptions = effortChoices(fixingModels, prefs.fixModel ?? '', prefs.fixEffort ?? '')
   return (
     <Stack gap="md">
       <Row justify="between">
@@ -129,6 +257,44 @@ export default function Panel() {
           </Button>
         )}
       </Row>
+      {catalog?.supported && (
+        <Collapsible title="Agent preferences" description="Choose the reviewer and fixing agents, models, and effort.">
+          <Select label="Reviewer" value={reviewer} options={reviewerOptions} onChange={(value) => void choose('reviewerAgent', value)} />
+          {reviewerModelOptions.length > 1 && (
+            <Select
+              label="Reviewer model"
+              value={prefs.model || DEFAULT_CHOICE}
+              options={reviewerModelOptions}
+              onChange={(value) => void choose('model', pickValue(value))}
+            />
+          )}
+          {reviewerEffortOptions.length > 1 && (
+            <Select
+              label="Reviewer effort"
+              value={prefs.reviewerEffort || DEFAULT_CHOICE}
+              options={reviewerEffortOptions}
+              onChange={(value) => void choose('reviewerEffort', pickValue(value))}
+            />
+          )}
+          <Select label="Fixing agent" value={fixingAgent} options={fixingOptions} onChange={(value) => void choose('agent', value)} />
+          {fixingModelOptions.length > 1 && (
+            <Select
+              label="Fixing model"
+              value={prefs.fixModel || DEFAULT_CHOICE}
+              options={fixingModelOptions}
+              onChange={(value) => void choose('fixModel', pickValue(value))}
+            />
+          )}
+          {fixingEffortOptions.length > 1 && (
+            <Select
+              label="Fixing effort"
+              value={prefs.fixEffort || DEFAULT_CHOICE}
+              options={fixingEffortOptions}
+              onChange={(value) => void choose('fixEffort', pickValue(value))}
+            />
+          )}
+        </Collapsible>
+      )}
       {notes > 0 && <Text muted>{`${notes} ${notes === 1 ? 'note' : 'notes'} in the review`}</Text>}
       {open.length > 0 && (
         <List label="Open findings">
