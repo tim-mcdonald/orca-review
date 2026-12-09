@@ -1,6 +1,6 @@
 // Headless reviewer backends. The review contract is agent-independent; each adapter owns only
 // invocation, read-only restriction and output decoding for one CLI.
-import { link, lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { exec, firstLine, type RunResult } from './git'
@@ -43,8 +43,7 @@ async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
     if (process.platform === 'win32') {
       if (stat.isDirectory()) await symlink(source, target, 'junction')
       else if (stat.isFile()) await link(source, target)
-    } else if (stat.isSymbolicLink()) await symlink(await readlink(source), target)
-    else await symlink(source, target)
+    } else await symlink(source, target)
   }
   return shadow
 }

@@ -89,9 +89,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    Pi is limited to `read`, `grep`, `find` and `ls` with MCP, extensions, skills, prompt templates,
    context files and session persistence disabled. OpenCode runs standalone with project
    configuration disabled and a plugin-owned inline reviewer agent that denies every action except
-   local read, glob, grep and list. Antigravity and Devin run in a temporary shadow view of the
-   workspace: the same files, but outside the repository and without root agent configuration, so
-   project hooks, MCP servers and project instructions are not discovered. Antigravity uses
+   local read, glob, grep and list. Antigravity and Devin run in a temporary linked view of the
+   workspace outside the repository, without root agent configuration, so project hooks and MCP
+   servers are not discovered. Instructions inside files remain untrusted data. Antigravity uses
    stream-json input with session-scoped permissions that deny writes, commands, network access,
    MCP and unsandboxed execution. Devin uses a plugin-owned permission file that denies execution,
    edits, writes, fetches, MCP tools and subagents.
@@ -137,10 +137,10 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 
 Reviewer agent (`claude`, `pi`, `opencode`, `agy`/`antigravity` or `devin`; default `claude`),
 reviewer model in that CLI's own model syntax, fixing/ask agent (default `claude`), fixing model
-where the launch supports it (currently Claude Code and Devin; empty inherits the reviewer model only when reviewer
-and fixing agent are the same), base branch, fix rounds, extra
-review instructions, and verification command. The verification command runs exactly as typed in
-every reviewed workspace, so set it to a command you already trust for the repositories you review.
+where the launch supports it (currently Claude Code and Devin; empty inherits the reviewer model
+only when reviewer and fixing agent are the same), base branch, fix rounds, extra review
+instructions, and verification command. The verification command runs exactly as typed in every
+reviewed workspace, so set it to a command you already trust for the repositories you review.
 
 ## Limits
 
