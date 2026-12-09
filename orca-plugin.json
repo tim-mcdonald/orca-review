@@ -42,7 +42,7 @@
       { "id": "review", "text": "Review", "icon": "bug", "tooltip": "Review Loop: open this workspace's review", "command": "open" }
     ],
     "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
-    "hooks": [{ "event": "agent.launch.before" }, { "event": "editor.save.before" }],
+    "hooks": [{ "event": "agent.launch.before" }],
     "settings": [
       {
         "key": "agent",
@@ -96,13 +96,6 @@
         "default": "",
         "maxLength": 500,
         "placeholder": "npm test"
-      },
-      {
-        "key": "reviewOnSave",
-        "title": "Keep the review fresh on save",
-        "description": "After a workspace has been reviewed once, an explicit save in Orca schedules a debounced re-review when the diff or HEAD changed. The hook never changes or blocks the saved text.",
-        "type": "boolean",
-        "default": true
       },
       {
         "key": "extraInstructions",

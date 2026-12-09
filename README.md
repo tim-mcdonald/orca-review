@@ -50,8 +50,8 @@ Orca's Checks panel and pull request tab.
 - **Threads from the pull request**: unresolved review threads from other people show as findings
   marked with their author. Each can be sent to the agent from its card; "fix all" leaves them out.
   A thread resolved on GitHub or GitLab is marked fixed, and open again if it is reopened there.
-- **Always fresh**: after a finished review, an explicit save in Orca's editor starts a new review
-  when the diff or base changed. It is debounced and can be turned off.
+- **Manual control**: a local review starts when you choose Review changes. The only automatic
+  re-review is the narrower re-check after a fixing agent you started finishes.
 - **New commits**: the tab says when the branch moved since the review and offers a new one.
 - **Memory**: dismissing a finding teaches later reviews in every worktree of the repository not
   to raise the same finding again unless the failure is materially different.
@@ -123,10 +123,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 ## Settings
 
 Reviewer model, fixing agent (default `claude`), fixing model (when the fixing agent is Claude
-Code; empty uses the reviewer model), base branch, fix rounds, extra review instructions,
-verification command, and whether saving a file re-reviews a finished review when the diff changed.
-The verification command runs exactly as typed in every reviewed workspace, so set it to a command
-you already trust for the repositories you review.
+Code; empty uses the reviewer model), base branch, fix rounds, extra review instructions, and
+verification command. The verification command runs exactly as typed in every reviewed workspace,
+so set it to a command you already trust for the repositories you review.
 
 ## Limits
 

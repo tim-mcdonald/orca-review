@@ -486,14 +486,12 @@ test('reviews a GitLab merge request: threads, approval first, each finding as i
   }
 })
 
-test('runs objective verification, remembers dismissals, and keeps a ready review fresh on save', async () => {
+test('runs objective verification and remembers dismissals across manual reviews', async () => {
   const dir = repo()
   const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
   const prompts: string[] = []
   let reviews = 0
   let verifications = 0
-  let pauseReviews = false
-  let unpause: () => void = () => undefined
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd === 'git') return realRun(cmd, args, options)
@@ -503,14 +501,13 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     }
     if (cmd !== 'claude') return NONE
     prompts.push(options?.input ?? '')
-    if (pauseReviews) await new Promise<void>((resolve) => (unpause = resolve))
     const first = reviews++ === 0
     const reply = first
       ? { summary: 'Adds b.', groups: [], findings: [{ severity: 'bug', title: 'Divides by zero', detail: 'Infinity', file: 'b.ts', line: 1 }] }
       : { summary: 'Updated.', groups: [], findings: [] }
     return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
   }
-  let settingValues: Record<string, unknown> = { verifyCommand: 'npm test', reviewOnSave: true }
+  let settingValues: Record<string, unknown> = { verifyCommand: 'npm test' }
   const host = mockHost({
     results: {
       'settings.get': () => ({ settings: settingValues }),
@@ -525,7 +522,6 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     for (let n = 0; n < 100 && !ok(); n++) await new Promise((resolve) => setTimeout(resolve, 5))
   }
   try {
-    main.timing.reviewDelayMs = 30
     const worker = await mountWorker(main, { host })
     await worker.request('review.run', {})
     await main.settled()
@@ -539,7 +535,7 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     assert.equal(remembered.some((m) => m.title === 'Divides by zero'), true)
 
     // With no global command, later reviews simply have no objective proof configured.
-    settingValues = { reviewOnSave: true }
+    settingValues = {}
     writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
     await worker.request('review.run', {})
     await main.settled()
@@ -547,36 +543,10 @@ test('runs objective verification, remembers dismissals, and keeps a ready revie
     assert.match(prompts[1] ?? '', /<dismissed_patterns>[\s\S]*Divides by zero/)
     assert.equal(read().verification, undefined)
 
-    const save = { workspaceId: 'w1', path: 'b.ts', languageId: 'typescript', text: 'export const b = 2\n' }
-    await worker.hooks.fire('editor.save.before', save)
-    await new Promise((resolve) => setTimeout(resolve, 80))
-    await main.settled()
-    assert.equal(prompts.length, 2)
-    writeFileSync(join(dir, 'b.ts'), 'export const b = 3\n')
-    await worker.hooks.fire('editor.save.before', { ...save, text: 'export const b = 3\n' })
-    await until(() => prompts.length === 3)
-    await main.settled()
-    assert.equal(prompts.length, 3)
-
-    // A save while that review is busy does not start a second reviewer: it marks the result
-    // stale, and the replacement starts as soon as the first review lands.
-    const before = prompts.length
-    pauseReviews = true
-    await worker.request('review.run', {})
-    await until(() => prompts.length === before + 1)
-    writeFileSync(join(dir, 'b.ts'), 'export const b = 4\n')
-    await worker.hooks.fire('editor.save.before', { ...save, text: 'export const b = 4\n' })
-    await new Promise((resolve) => setTimeout(resolve, 80))
-    assert.equal(prompts.length, before + 1)
-    pauseReviews = false
-    unpause()
-    await until(() => prompts.length === before + 2)
-    await main.settled()
     assert.equal(read().state, 'ready')
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
     exec.run = realRun
-    main.timing.reviewDelayMs = 30_000
   }
 })

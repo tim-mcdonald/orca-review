@@ -28,17 +28,9 @@ export async function settled(): Promise<void> {
 }
 
 /** How long a fixing agent must stay done before its fix is re-checked; tests shorten it. */
-export const timing = { settleMs: 15_000, reviewDelayMs: 30_000 }
+export const timing = { settleMs: 15_000 }
 /** The pending re-check of each workspace whose fixing agent just went done. */
 const settling = new Map<string, ReturnType<typeof setTimeout>>()
-/** Debounced automatic reviews after explicit saves in Orca's editor. */
-const saved = new Map<string, ReturnType<typeof setTimeout>>()
-/** Save checks serialized by workspace: a slow diff read must not race the review it starts. */
-const saveChecks = new Map<string, Promise<void>>()
-/** Workspaces whose diff changed while a review or fix was too busy to restart it. */
-const stale = new Set<string>()
-/** The exact diff each running review is reading, so a save already inside it is not stale. */
-const inFlightDiff = new Map<string, string>()
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -54,8 +46,7 @@ async function readSettings(orca: OrcaWorkerApi) {
     baseBranch: text('baseBranch'),
     extraInstructions: text('extraInstructions'),
     fixRounds: typeof all.fixRounds === 'number' ? all.fixRounds : 1,
-    verifyCommand: text('verifyCommand'),
-    reviewOnSave: all.reviewOnSave !== false
+    verifyCommand: text('verifyCommand')
   }
 }
 
@@ -202,7 +193,6 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
     if (fixRound === 0 && (await load(ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
     await start(orca, ws, fixRound)
   } catch (e) {
-    inFlightDiff.delete(ws.id)
     // A re-check that never started cleared nothing: give the fix's findings back, or they stay
     // "fixing" and every later fix is refused.
     const now = fixRound > 0 ? await load(ws) : null
@@ -221,16 +211,12 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
 }
 
 async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Promise<void> {
-  // A full review reads the whole current diff; a narrowed fix re-check does not clear staleness.
-  if (fixRound === 0) stale.delete(ws.id)
   const settings = await readSettings(orca)
   const previous = await load(ws)
   const verifyCommand = settings.verifyCommand
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
-  const diffId = `${sha(diff.patch)}:${diff.headSha}:${diff.baseSha}`
-  inFlightDiff.set(ws.id, diffId)
   const { files, hunks } = parseDiff(diff.patch)
   if (files.length === 0) throw new Error(`No changes against ${diff.base}`)
   // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
@@ -245,7 +231,6 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     baseSha: diff.baseSha,
     headSha: diff.headSha,
     dirty: diff.dirty,
-    patchSha: sha(diff.patch),
     headNow: diff.headSha,
     // A failed read (offline, signed out) keeps the pull request already known.
     ...(found ? { pr: found.pr } : carried?.pr ? { pr: carried.pr } : {}),
@@ -339,9 +324,6 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
       .catch((e: unknown) => orca.log(`review of ${ws.name}: ${message(e)}`))
       .finally(() => {
         running.delete(ws.id)
-        inFlightDiff.delete(ws.id)
-        // A save during the review made its result stale before it landed: replace it now.
-        if (stale.delete(ws.id)) void run(orca, ws).catch((e: unknown) => orca.log(`stale review of ${ws.name}: ${message(e)}`))
       })
   )
 }
@@ -439,44 +421,6 @@ async function reviewOf(orca: OrcaWorkerApi, workspaceId: string): Promise<{ ws:
   const review = await load(ws)
   if (!review) throw new Error('This workspace has no review')
   return { ws, review }
-}
-
-/** Reviews a save only when it changed the reviewed diff or moved HEAD; never for a workspace with no review. */
-async function reviewAfterSave(orca: OrcaWorkerApi, workspaceId: string): Promise<void> {
-  const settings = await readSettings(orca)
-  if (!settings.reviewOnSave) return
-  const ws = await workspaceOf(orca, workspaceId)
-  const current = await load(ws)
-  if (!current) return
-  const diff = await collectDiff(ws.path, current.base)
-  if (parseDiff(diff.patch).files.length === 0) return
-  const diffId = `${sha(diff.patch)}:${diff.headSha}:${diff.baseSha}`
-  const moved = diff.headSha !== current.headSha || diff.baseSha !== current.baseSha
-  const changed = sha(diff.patch) !== current.patchSha
-  if (!moved && !changed && current.patchSha) return
-  if (current.state !== 'ready' || current.fix || running.has(ws.id) || starting.has(ws.id)) {
-    if (inFlightDiff.get(ws.id) !== diffId) stale.add(ws.id)
-    return
-  }
-  await run(orca, ws)
-}
-
-function scheduleSavedReview(orca: OrcaWorkerApi, workspaceId: string): void {
-  clearTimeout(saved.get(workspaceId))
-  saved.set(
-    workspaceId,
-    setTimeout(() => {
-      saved.delete(workspaceId)
-      const prior = saveChecks.get(workspaceId) ?? Promise.resolve()
-      const check = prior
-        .then(() => reviewAfterSave(orca, workspaceId))
-        .catch((e: unknown) => orca.log(`review after save: ${message(e)}`))
-      saveChecks.set(workspaceId, check)
-      void check.finally(() => {
-        if (saveChecks.get(workspaceId) === check) saveChecks.delete(workspaceId)
-      })
-    }, timing.reviewDelayMs)
-  )
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -621,14 +565,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.hooks.on('agent.launch.before', (event, next) => {
     if (launchModel && event.agent === 'claude')
       return next({ ...event, env: { ...event.env, ANTHROPIC_MODEL: launchModel } })
-  })
-
-  // Explicit saves keep an existing review fresh while the person works. The hook never rewrites
-  // or refuses text; it only schedules a debounced review after the write has landed.
-  orca.hooks.on('editor.save.before', (event, next) => {
-    const parts = event.path.replace(/\\/g, '/').split('/')
-    if (event.workspaceId && !parts.includes('.orca')) scheduleSavedReview(orca, event.workspaceId)
-    return next(event)
   })
 
   orca.events.on('workspace.changed', () => showStatus(orca))

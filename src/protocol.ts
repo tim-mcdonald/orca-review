@@ -112,8 +112,6 @@ export type Review = {
   headSha: string
   /** Uncommitted changes were part of the diff. */
   dirty: boolean
-  /** A hash of the exact diff text, used to avoid re-reviewing a save that changed nothing. */
-  patchSha?: string
   /** The workspace's HEAD when last looked at: not `headSha` once commits landed after the review. */
   headNow?: string
   pr?: PullRequest
