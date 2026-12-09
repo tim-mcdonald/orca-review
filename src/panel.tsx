@@ -258,7 +258,7 @@ export default function Panel() {
         )}
       </Row>
       {catalog?.supported && (
-        <Collapsible title="Agent preferences" description="Choose the reviewer and fixing agents, models, and effort.">
+        <Collapsible title="Agent preferences" description="Choose the default reviewer and fixing agents, models, and effort.">
           <Select label="Reviewer" value={reviewer} options={reviewerOptions} onChange={(value) => void choose('reviewerAgent', value)} />
           {reviewerModelOptions.length > 1 && (
             <Select
