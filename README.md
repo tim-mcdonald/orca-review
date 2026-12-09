@@ -23,6 +23,12 @@ Orca's Checks panel and pull request tab.
   or by file. Findings also show under the line they are about.
 - **Progress**: while a review, a fix or a re-check runs, the tab shows what is running and for
   how long, and the panel and status bar say the same.
+- **Decision and evidence**: each review opens with merge risk and objective proof when a
+  verification command is configured: passed or failed, exit code, duration and output. Reviewer
+  suggested checks stay collapsed as advice, never as evidence.
+- **Coverage accounting**: git and the plugin, not the model, count changed files and hunks, how
+  many fit in the review prompt, large files that could not be reviewed, and hunks the reviewer
+  failed to place. Gaps make the review say **Partial review** instead of pretending to be clear.
 - **Findings** as bug, warning or info, sorted into Needs your attention, Agent is fixing, Notes,
   Fixed and Dismissed. A review is clear when no bug or warning is open: info findings are notes,
   shown in the tab but not counted.
@@ -44,7 +50,11 @@ Orca's Checks panel and pull request tab.
 - **Threads from the pull request**: unresolved review threads from other people show as findings
   marked with their author. Each can be sent to the agent from its card; "fix all" leaves them out.
   A thread resolved on GitHub or GitLab is marked fixed, and open again if it is reopened there.
+- **Manual control**: a local review starts when you choose Review changes. The only automatic
+  re-review is the narrower re-check after a fixing agent you started finishes.
 - **New commits**: the tab says when the branch moved since the review and offers a new one.
+- **Memory**: dismissing a finding teaches later reviews in every worktree of the repository not
+  to raise the same finding again unless the failure is materially different.
 - **Keys** in the review tab: `a` approve, `r` request changes, `c` comment, `n` read the pull
   request again.
 - **Review panel** in the right sidebar, a status bar item for the focused workspace, and three
@@ -89,17 +99,23 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    review, fixed and dismissed findings are sent as closed. A new finding with the file and title
    of an existing one adds no second card, and a bug or warning that repeats a fixed finding
    reopens it.
-6. **Fix with agent** launches the agent you chose in Settings through Orca, as a normal agent
+6. Repository instructions can live in `.reviewloop.md`. They are read from the base branch, not
+   from the branch under review, so the change cannot rewrite its own review rules. Dismissed
+   findings are kept in plugin storage under a hash of the repository's common git directory and
+   are shown to later reviews as rejection feedback. When `verifyCommand` is set, that command
+   runs in the workspace beside the review and its result is stored with the round it belongs to.
+   A failed result is passed to the fixing agent as evidence to reproduce and fix.
+7. **Fix with agent** launches the agent you chose in Settings through Orca, as a normal agent
    terminal with your usual permissions. It is asked to fix the cause of each finding, not only
    the reported input. The re-check starts once Orca has reported that agent done for 15 seconds
    (it reports done for an instant while an agent starts and between steps).
 
-7. The pull request is read with `gh pr view` or `glab mr view` (by Orca's link for the workspace,
+8. The pull request is read with `gh pr view` or `glab mr view` (by Orca's link for the workspace,
    else by the branch) when a review starts, when the review tab opens, on Refresh and before a
    review is sent. A review is sent as the signed-in user, pinned to the reviewed commit. The
    reviewer's words come from code it read, so they are sent with `@` mentions and GitLab quick
    actions (a line that starts with `/`) disarmed.
-8. GitHub takes a review as one request. GitLab has no such thing, so it goes in parts: the
+9. GitHub takes a review as one request. GitLab has no such thing, so it goes in parts: the
    approval or the request for changes first (if GitLab refuses it, nothing is sent), then each
    ticked finding as its own thread, then your summary as a comment. A finding GitLab refuses on
    its line goes into that comment with its file and line.
@@ -107,8 +123,9 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 ## Settings
 
 Reviewer model, fixing agent (default `claude`), fixing model (when the fixing agent is Claude
-Code; empty uses the reviewer model), base branch, fix rounds, extra review
-instructions.
+Code; empty uses the reviewer model), base branch, fix rounds, extra review instructions, and
+verification command. The verification command runs exactly as typed in every reviewed workspace,
+so set it to a command you already trust for the repositories you review.
 
 ## Limits
 
@@ -123,6 +140,8 @@ instructions.
   Fix on that thread's card, never with "fix all" or a later fix round.
 - No review queue, no merge button (Orca's pull request tab has one), no resolving threads, no
   syntax highlighting, no move detection beyond git's rename detection.
+- The verification command is only objective evidence for the command you configured; it is not a
+  proof that the whole change is correct.
 - Workspaces on SSH hosts or paired servers are refused.
 
 ## Measuring the loop
@@ -184,6 +203,7 @@ A review of these fixtures takes about 10 seconds and 6 cents.
   or not at all. The re-check now reads the whole function around a fix for that reason; that
   change was made after the latest run and is not measured yet.
 - The headless fixer (file tools only, no shell) is not the same as an agent session in Orca.
+
 
 ## Credits
 

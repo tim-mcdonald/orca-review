@@ -132,6 +132,18 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
 
 export const headOf = async (cwd: string): Promise<string> => (await git(cwd, 'rev-parse', 'HEAD')).trim()
 
+/** A file as the base branch has it; never the reviewed branch's possibly hostile replacement. */
+export async function baseFile(cwd: string, base: string, path: string, max = 20_000): Promise<string> {
+  const r = await exec.run('git', ['show', `${base}:${path}`], { cwd, timeoutMs: 10_000 }).catch(() => null)
+  return r?.code === 0 ? r.stdout.slice(0, max) : ''
+}
+
+/** The shared git directory, stable across worktrees of one repository. */
+export async function commonGitDir(cwd: string): Promise<string> {
+  const dir = (await git(cwd, 'rev-parse', '--git-common-dir')).trim()
+  return resolve(cwd, dir)
+}
+
 /** Keeps the review folder out of `git status` without touching the repository's .gitignore. */
 export async function hideReviewDir(cwd: string): Promise<void> {
   const file = resolve(cwd, (await git(cwd, 'rev-parse', '--git-path', 'info/exclude')).trim())

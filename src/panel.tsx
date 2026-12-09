@@ -18,7 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import { fixTargets, phaseText, prText } from './guide'
+import { coverageGaps, fixTargets, phaseText, prText } from './guide'
 import type { Finding, PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
@@ -63,14 +63,40 @@ export default function Panel() {
   const fixable = r ? fixTargets(r).length : 0
   const notes = all.length - fixable
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
+  const verification = r?.verification
+  const gaps = coverageGaps(r?.coverage)
   const busy = r && phaseText(r.phase, r.findings)
   return (
     <Stack gap="md">
       <Row justify="between">
         <Heading>{current.workspace.name}</Heading>
         {r?.state === 'ready' && (
-          <Badge tone={fixing > 0 ? 'accent' : open.length > 0 ? 'warning' : 'success'}>
-            {fixing > 0 ? `Fixing ${fixing}` : open.length > 0 ? `${open.length} open` : 'Clear'}
+          <Badge
+            tone={
+              fixing > 0
+                ? 'accent'
+                : open.length > 0
+                  ? 'warning'
+                  : verification?.status === 'failed' || verification?.status === 'error'
+                    ? 'danger'
+                    : gaps.length > 0
+                      ? 'warning'
+                      : verification?.status === 'running'
+                        ? 'accent'
+                        : 'success'
+            }
+          >
+            {fixing > 0
+              ? `Fixing ${fixing}`
+              : open.length > 0
+                ? `${open.length} open`
+                : verification?.status === 'failed' || verification?.status === 'error'
+                  ? 'Verification failed'
+                  : gaps.length > 0
+                    ? 'Partial review'
+                    : verification?.status === 'running'
+                      ? 'Verifying'
+                      : 'Clear'}
           </Badge>
         )}
       </Row>

@@ -90,6 +90,33 @@ button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: 
 .clear { display: flex; align-items: center; gap: 8px; color: ${MUTED}; }
 .clear .icon { color: ${GREEN}; }
 
+.decision-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.risk { padding: 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
+.risk .label, .proof-plan .label { display: block; margin-bottom: 4px; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; color: ${MUTED}; }
+.risk strong { display: block; margin-bottom: 4px; font-size: 15px; text-transform: capitalize; }
+.risk.low strong { color: ${GREEN}; }
+.risk.medium strong { color: ${AMBER}; }
+.risk.high strong, .risk.critical strong { color: ${RED}; }
+.risk p { font-size: 12px; color: ${mix(FG, 82, MUTED)}; }
+.verify { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
+.verify > .icon, .verify > .spin { margin-top: 3px; }
+.verify.passed > .icon { color: ${GREEN}; }
+.verify.warning > .icon { color: ${AMBER}; }
+.verify.failed > .icon, .verify.error > .icon { color: ${RED}; }
+.verify-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.verify-main strong { font-weight: 600; }
+.verify-main code { overflow-wrap: anywhere; }
+.verify-main .muted { width: 100%; font-size: 12px; }
+.verify-output { margin-top: 6px; }
+.output { max-height: 260px; overflow: auto; margin: 8px 0 0; padding: 10px 12px; border-radius: ${RADIUS}; background: var(--orca-background); color: ${mix(FG, 88, MUTED)}; font: 11px/1.5 var(--code-font, var(--orca-font-mono, ui-monospace, monospace)); white-space: pre-wrap; overflow-wrap: anywhere; }
+.proof-plan { margin-top: 10px; padding: 10px 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
+.proof-step { display: grid; gap: 3px; padding: 8px 0; border-top: 1px solid ${BORDER}; }
+.proof-step:first-of-type { border-top: 0; }
+.proof-step code { justify-self: start; }
+.proof-step p, .proof-note { font-size: 12px; color: ${MUTED}; }
+.proof-note { margin: 0 0 6px; }
+.proof-body { padding-top: 8px; }
+
 summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; border-radius: calc(${RADIUS} - 2px); }
 summary::-webkit-details-marker { display: none; }
 .chev { color: ${MUTED}; transition: transform .15s; }

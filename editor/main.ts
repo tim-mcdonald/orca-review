@@ -1,7 +1,7 @@
 // The review tab. It only draws the review file: every action is a request to the worker, which
 // rewrites the file, and Orca hands the new document back. Text from the review is always set
 // as text, never as HTML: the reviewer's words and the diff are untrusted.
-import { fixTargets, inlineOk, phaseOf, phaseText, postable, prNoun, prRef } from '../src/guide'
+import { coverageGaps, fixTargets, inlineOk, phaseOf, phaseText, postable, prNoun, prRef } from '../src/guide'
 import {
   SCHEMA,
   type FileDiff,
@@ -19,6 +19,8 @@ let review: Review | null = null
 let layout: 'guide' | 'files' = 'guide'
 /** Groups, files and buckets the person folded; kept across redraws. */
 const folded = new Set<string>(['bucket:fixed', 'bucket:dismissed'])
+/** Default-collapsed details the person opened; kept across redraws. */
+const opened = new Set<string>()
 /** The finding, hunk or "change" whose question box is open. */
 let asking = ''
 /** What is typed in that box so far: every redraw builds a new input. */
@@ -82,6 +84,13 @@ function fold(cls: string, key: string, summary: Child[], ...body: Child[]): HTM
   const d = el('details', cls, '', el('summary', '', '', icon('chevron', 'chev'), ...summary), ...body)
   d.open = !folded.has(key)
   d.addEventListener('toggle', () => (d.open ? folded.delete(key) : folded.add(key)))
+  return d
+}
+
+function closedFold(cls: string, key: string, summary: Child[], ...body: Child[]): HTMLElement {
+  const d = el('details', cls, '', el('summary', '', '', icon('chevron', 'chev'), ...summary), ...body)
+  d.open = opened.has(key)
+  d.addEventListener('toggle', () => (d.open ? opened.add(key) : opened.delete(key)))
   return d
 }
 
@@ -199,6 +208,117 @@ function skeleton(): HTMLElement {
     box.append(line)
   }
   return box
+}
+
+const VERIFY_LABEL = { running: 'Verification running', passed: 'Verification passed', failed: 'Verification failed', error: 'Verification error' } as const
+
+function verificationView(r: Review): HTMLElement | null {
+  const v = r.verification
+  const plan = r.verificationPlan ?? []
+  const gaps = coverageGaps(r.coverage)
+  if (!v && plan.length === 0 && gaps.length === 0) return null
+  const section = el('section', 'decision', '', el('h2', '', 'Evidence'))
+  if (r.coverage && gaps.length > 0)
+    section.append(
+      el(
+        'div',
+        'verify warning',
+        '',
+        icon('warning'),
+        el(
+          'div',
+          'verify-main',
+          '',
+          el('strong', '', 'Coverage needs care'),
+          el('span', 'muted', gaps.join(' · ')),
+          el(
+            'span',
+            'muted',
+            `${r.coverage.promptHunks}/${r.coverage.hunks} hunks in the prompt${r.coverage.excludedFiles > 0 ? ` · ${r.coverage.excludedFiles} binary/lockfile excluded` : ''}`
+          )
+        )
+      )
+    )
+  if (v) {
+    const output = v.output || v.error
+    section.append(
+      el(
+        'div',
+        `verify ${v.status}`,
+        '',
+        v.status === 'running' ? el('span', 'spin') : icon(v.status === 'passed' ? 'check' : 'warning'),
+        el(
+          'div',
+          'verify-main',
+          '',
+          el('strong', '', VERIFY_LABEL[v.status]),
+          el('code', '', v.command),
+          el(
+            'span',
+            'muted',
+            [
+              v.exitCode !== undefined ? `exit ${v.exitCode}` : '',
+              v.durationMs !== undefined ? `${(v.durationMs / 1000).toFixed(1)}s` : '',
+              v.status === 'running' ? 'running now' : ''
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          )
+        )
+      )
+    )
+    if (output)
+      section.append(
+        closedFold(
+          'verify-output',
+          `verify-output:${r.round}`,
+          [el('span', '', v.error ? 'Error' : 'Output')],
+          el('pre', 'output', output)
+        )
+      )
+  }
+  if (plan.length > 0)
+    section.append(
+      closedFold(
+        'proof-plan',
+        'proof-plan',
+        [el('span', '', 'Suggested checks')],
+        el(
+          'div',
+          'proof-body',
+          '',
+          el('p', 'proof-note', 'Reviewer suggestions are advice, not evidence.'),
+          ...plan.map((step) => {
+            const command = step.command
+            return el('div', 'proof-step', '', el('strong', '', step.title), command && el('code', '', command), prose('', step.why))
+          })
+        )
+      )
+    )
+  return section
+}
+
+function readinessView(r: Review): HTMLElement | null {
+  if (!r.risk) return null
+  return el(
+    'section',
+    'decision',
+    '',
+    el('h2', '', 'Decision'),
+    el(
+      'div',
+      'decision-grid',
+      '',
+      el(
+        'div',
+        `risk ${r.risk.level}`,
+        '',
+        el('span', 'label', 'Merge risk'),
+        el('strong', '', r.risk.level),
+        r.risk.explanation && prose('', r.risk.explanation)
+      )
+    )
+  )
 }
 
 function findingsView(r: Review): HTMLElement {
@@ -463,6 +583,7 @@ function headerView(r: Review): HTMLElement {
   const fixable = open.filter((f) => f.severity !== 'info')
   const toFix = fixTargets(r).length
   const busy = phaseText(phaseOf(r), r.findings)
+  const gaps = coverageGaps(r.coverage)
   const adds = r.files.reduce((sum, f) => sum + f.adds, 0)
   const dels = r.files.reduce((sum, f) => sum + f.dels, 0)
   const [tone, state] =
@@ -470,7 +591,13 @@ function headerView(r: Review): HTMLElement {
       ? ['danger', 'Review failed']
       : fixable.length > 0
         ? ['warning', plural(fixable.length, 'open finding')]
-        : ['success', 'Clear']
+        : r.verification?.status === 'failed' || r.verification?.status === 'error'
+          ? ['danger', 'Verification failed']
+          : gaps.length > 0
+            ? ['warning', 'Partial review']
+            : r.verification?.status === 'running'
+              ? ['accent', 'Verifying']
+              : ['success', 'Clear']
   const tab = (name: typeof layout, label: string) => {
     const b = button(label, () => void (layout = name), '')
     b.setAttribute('aria-pressed', String(layout === name))
@@ -527,6 +654,8 @@ function render(): void {
   const problem = notice || r.error
   // Commits landed after the review: its lines and findings are about older code.
   const moved = r.state !== 'reviewing' && !r.fix && r.headNow && r.headNow !== r.headSha
+  const readiness = readinessView(r)
+  const evidence = verificationView(r)
   root.replaceChildren(
     headerView(r),
     ...(problem ? [el('div', notice && good ? 'notice good' : 'notice', '', icon(notice && good ? 'check' : 'warning'), el('p', '', problem))] : []),
@@ -550,6 +679,8 @@ function render(): void {
       el('h2', '', 'Overview'),
       r.summary ? prose('', r.summary) : r.state === 'reviewing' ? skeleton() : el('p', 'muted', 'No summary.')
     ),
+    ...(readiness ? [readiness] : []),
+    ...(evidence ? [evidence] : []),
     findingsView(r),
     changesView(r)
   )
