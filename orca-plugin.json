@@ -55,21 +55,19 @@
       {
         "key": "reviewerAgent",
         "title": "Reviewer agent",
-        "description": "The headless read-only reviewer: claude, pi, opencode, agy (antigravity), or devin. The review prompt, diff validation and fix loop are the same for every reviewer.",
+        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and uses the agent's own/default model.",
         "type": "string",
         "default": "claude",
-        "enum": ["claude", "pi", "opencode", "agy", "devin"],
-        "enumLabels": ["Claude Code", "Pi", "OpenCode", "Antigravity CLI", "Devin CLI"],
         "maxLength": 40
       },
       {
         "key": "model",
         "title": "Reviewer model",
-        "description": "The reviewer model, in the selected reviewer CLI's own syntax. Leave empty for that agent's default.",
+        "description": "The reviewer model, in the selected headless reviewer CLI's own syntax. Leave empty for that agent's default. Ignored in terminal:<agent> mode because Orca's generic launch API has no model parameter.",
         "type": "string",
         "default": "",
         "maxLength": 100,
-        "placeholder": "Reviewer agent's default"
+        "placeholder": "Headless reviewer adapter model"
       },
       {
         "key": "fixModel",

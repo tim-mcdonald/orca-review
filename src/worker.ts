@@ -8,6 +8,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
 import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
 import { askReviewer } from './reviewer'
+import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
 import { loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
@@ -276,19 +277,18 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const job = async (): Promise<void> => {
     let done: Review
     try {
-      const reply = await askReviewer(
-        ws.path,
-        // Narrowed only for the re-check after a fix, and only if the last review finished:
-        // "Review again" and a retry after a failure read the whole change.
-        reviewPrompt(
-          started,
-          instructions,
-          fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
-          memory
-        ),
-        settings.model,
-        settings.reviewerAgent
+      // Narrowed only for the re-check after a fix, and only if the last review finished:
+      // "Review again" and a retry after a failure read the whole change.
+      const prompt = reviewPrompt(
+        started,
+        instructions,
+        fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
+        memory
       )
+      const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
+      const reply = terminalAgent
+        ? await askOrcaTerminalReviewer(orca, ws, prompt, terminalAgent)
+        : await askReviewer(ws.path, prompt, settings.model, settings.reviewerAgent)
       // Read again: a finding may have been dismissed while the reviewer worked.
       done = { ...applyReply((await load(ws)) ?? started, reply), state: 'ready' }
     } catch (e) {

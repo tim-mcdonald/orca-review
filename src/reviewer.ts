@@ -12,7 +12,7 @@ export function reviewerAgent(value: string): ReviewerAgent {
   const normalized = value.trim().toLowerCase()
   const agent = normalized === 'antigravity' ? 'agy' : normalized
   if ((REVIEWER_AGENTS as readonly string[]).includes(agent)) return agent as ReviewerAgent
-  throw new Error(`Unknown reviewer agent "${value}". Use one of: ${REVIEWER_AGENTS.join(', ')}`)
+  throw new Error(`Unknown reviewer agent "${value}". Use one of: ${REVIEWER_AGENTS.join(', ')}; or terminal:<agent> for any Orca agent with normal terminal permissions`)
 }
 
 const WORKSPACE_CUSTOMIZATIONS = new Set([
