@@ -46,29 +46,39 @@
     "settings": [
       {
         "key": "agent",
-        "title": "Fixing agent",
-        "description": "The agent Orca launches in the workspace to fix findings and answer questions, by its Orca id (claude, codex, cursor, gemini, ...). The review itself always runs on Claude Code, headless and read-only.",
+        "title": "Fixing / ask agent",
+        "description": "The agent Orca launches in the workspace to fix findings and answer questions, by its Orca id (claude, pi, opencode, antigravity, devin, codex, cursor, gemini, ...). It runs as a normal agent terminal with your usual permissions.",
         "type": "string",
         "default": "claude",
         "maxLength": 40
       },
       {
+        "key": "reviewerAgent",
+        "title": "Reviewer agent",
+        "description": "The headless read-only reviewer: claude, pi, opencode, agy (antigravity), or devin. The review prompt, diff validation and fix loop are the same for every reviewer.",
+        "type": "string",
+        "default": "claude",
+        "enum": ["claude", "pi", "opencode", "agy", "devin"],
+        "enumLabels": ["Claude Code", "Pi", "OpenCode", "Antigravity CLI", "Devin CLI"],
+        "maxLength": 40
+      },
+      {
         "key": "model",
         "title": "Reviewer model",
-        "description": "The Claude Code model that reviews (sonnet, opus, haiku or a full model id). Leave empty for Claude Code's default.",
+        "description": "The reviewer model, in the selected reviewer CLI's own syntax. Leave empty for that agent's default.",
         "type": "string",
         "default": "",
         "maxLength": 100,
-        "placeholder": "Claude Code's default"
+        "placeholder": "Reviewer agent's default"
       },
       {
         "key": "fixModel",
         "title": "Fixing model",
-        "description": "The model for the fixing agent, which also answers questions, when that agent is Claude Code (sonnet, opus, haiku or a full model id). Leave empty to use the reviewer model. Other fixing agents use their own default.",
+        "description": "The model for the fixing/ask agent when Orca can carry it into that agent launch (currently Claude Code and Devin). Leave empty for the agent's default; when it is the same agent as the reviewer, the reviewer model carries over.",
         "type": "string",
         "default": "",
         "maxLength": 100,
-        "placeholder": "Same as the reviewer model"
+        "placeholder": "Agent's default"
       },
       {
         "key": "baseBranch",

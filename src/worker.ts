@@ -6,7 +6,8 @@ import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
-import { askReviewer, baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
+import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
+import { askReviewer } from './reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
 import { loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
@@ -38,11 +39,15 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' 
 async function readSettings(orca: OrcaWorkerApi) {
   const all = await orca.settings.get()
   const text = (key: string): string => (typeof all[key] === 'string' ? all[key].trim() : '')
+  const agent = text('agent') || 'claude'
+  const reviewerAgent = text('reviewerAgent') || 'claude'
+  const model = text('model')
   return {
-    agent: text('agent') || 'claude',
-    model: text('model'),
-    // Empty means the reviewer's model: one model set in Settings covers both.
-    fixModel: text('fixModel') || text('model'),
+    agent,
+    reviewerAgent,
+    model,
+    // Model syntax is agent-specific, so the reviewer model carries over only for the same agent.
+    fixModel: text('fixModel') || (agent === reviewerAgent ? model : ''),
     baseBranch: text('baseBranch'),
     extraInstructions: text('extraInstructions'),
     fixRounds: typeof all.fixRounds === 'number' ? all.fixRounds : 1,
@@ -281,7 +286,8 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
           fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
           memory
         ),
-        settings.model
+        settings.model,
+        settings.reviewerAgent
       )
       // Read again: a finding may have been dismissed while the reviewer worked.
       done = { ...applyReply((await load(ws)) ?? started, reply), state: 'ready' }
@@ -343,13 +349,18 @@ async function fix(
   }
 }
 
-/** The model for the agent launch in flight, read by the launch hook; empty when there is none. */
-let launchModel = ''
+/** Model environment Orca can carry into a launch without rewriting its command line. */
+const LAUNCH_MODEL_ENV: Record<string, string> = {
+  claude: 'ANTHROPIC_MODEL',
+  devin: 'DEVIN_MODEL'
+}
+
+/** The model environment for the agent launch in flight; null when there is none. */
+let launchModel: { agent: string; env: Record<string, string> } | null = null
 
 /**
- * Starts the agent from Settings in a workspace. Orca's launch takes no model, so for Claude Code
- * the launch hook hands it the fixing model from Settings; with no model set it runs on Claude's own default.
- * shortcut: other agents launch on their own default model, add their model env or flag when wanted.
+ * Starts the agent from Settings in a workspace. The launch itself is Orca's agent abstraction;
+ * model selection is an optional per-agent capability because Orca's plugin launch API has no model.
  */
 let launchQueue: Promise<unknown> = Promise.resolve()
 
@@ -357,12 +368,13 @@ function launchAgent(orca: OrcaWorkerApi, ws: Workspace, prompt: string): Promis
   // One launch at a time: launchModel is shared, so overlapping launches would clear each other's.
   const launch = async (): Promise<{ terminalId: string }> => {
     const { agent, fixModel } = await readSettings(orca)
-    // An environment value: nothing but the characters a model name has.
-    launchModel = agent === 'claude' && /^[\w.:[\]-]+$/.test(fixModel) ? fixModel : ''
+    const variable = LAUNCH_MODEL_ENV[agent]
+    launchModel =
+      variable && /^[\w.:[\]-]+$/.test(fixModel) ? { agent, env: { [variable]: fixModel } } : null
     try {
       return await orca.host.call('agent.launch', { workspaceId: ws.id, agent, prompt })
     } finally {
-      launchModel = ''
+      launchModel = null
     }
   }
   const result = launchQueue.then(launch, launch)
@@ -563,8 +575,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Only this plugin's own launches, and only while one is in flight: every other launch passes.
   orca.hooks.on('agent.launch.before', (event, next) => {
-    if (launchModel && event.agent === 'claude')
-      return next({ ...event, env: { ...event.env, ANTHROPIC_MODEL: launchModel } })
+    if (launchModel?.agent === event.agent)
+      return next({ ...event, env: { ...event.env, ...launchModel.env } })
   })
 
   orca.events.on('workspace.changed', () => showStatus(orca))

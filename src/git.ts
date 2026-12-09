@@ -44,7 +44,7 @@ function spawnRun(cmd: string, args: string[], options: RunOptions = {}): Promis
 
 let loginPath: Promise<string> | undefined
 /**
- * Orca started from Finder has a short PATH, so git from Homebrew or claude in ~/.local/bin is
+ * Orca started from Finder has a short PATH, so git from Homebrew or a reviewer CLI in ~/.local/bin is
  * missing: ask the person's shell once for the PATH their terminal has.
  * shortcut: POSIX shells only; on Windows the worker's own PATH is used.
  */
@@ -66,10 +66,13 @@ function terminalPath(): Promise<string> {
 /** Replaceable so tests can stand in for the reviewer agent. */
 export const exec = {
   run: async (cmd: string, args: string[], options: RunOptions = {}): Promise<RunResult> =>
-    spawnRun(cmd, args, { ...options, env: { ...process.env, PATH: await terminalPath() } })
+    spawnRun(cmd, args, {
+      ...options,
+      env: { ...process.env, ...options.env, PATH: await terminalPath() }
+    })
 }
 
-const firstLine = (s: string): string => s.trim().split('\n')[0] ?? ''
+export const firstLine = (s: string): string => s.trim().split('\n')[0] ?? ''
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const r = await exec.run('git', ['-c', 'core.quotepath=off', ...args], { cwd })
@@ -152,52 +155,4 @@ export async function hideReviewDir(cwd: string): Promise<void> {
   if (current.split('\n').includes(entry)) return
   await mkdir(dirname(file), { recursive: true })
   await appendFile(file, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`)
-}
-
-const READ_ONLY_TOOLS = 'Read,Grep,Glob'
-
-/**
- * Asks Claude Code, headless and read-only, in the workspace: file tools only, no shell, no MCP
- * servers, no hooks or project settings, no saved session. Resolves with its reply text.
- * shortcut: Claude Code only; add other agents' read-only command lines here when wanted.
- */
-export async function askReviewer(cwd: string, prompt: string, model: string): Promise<string> {
-  const r = await exec.run(
-    'claude',
-    [
-      '-p',
-      '--output-format',
-      'json',
-      '--tools',
-      READ_ONLY_TOOLS,
-      '--allowedTools',
-      READ_ONLY_TOOLS,
-      // Anything else that would ask for permission is denied, not waited on.
-      '--permission-mode',
-      'dontAsk',
-      '--strict-mcp-config',
-      '--setting-sources',
-      'user',
-      '--settings',
-      JSON.stringify({ disableAllHooks: true }),
-      '--no-session-persistence',
-      '--disable-slash-commands',
-      ...(model ? ['--model', model] : [])
-    ],
-    { cwd, input: prompt, timeoutMs: 20 * 60_000 }
-  )
-  let out: unknown
-  try {
-    out = JSON.parse(r.stdout)
-  } catch {
-    out = undefined
-  }
-  // One result object, or (newer versions) every event as a list.
-  const result: unknown = Array.isArray(out) ? out.filter((e) => e?.type === 'result').at(-1) : out
-  const reply = (result as { result?: unknown; is_error?: boolean } | undefined) ?? {}
-  if (r.code !== 0 || reply.is_error || typeof reply.result !== 'string')
-    throw new Error(
-      `claude failed: ${firstLine(typeof reply.result === 'string' ? reply.result : r.stderr) || `exit ${r.code}`}`
-    )
-  return reply.result
 }

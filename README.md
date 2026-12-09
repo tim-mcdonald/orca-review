@@ -62,9 +62,11 @@ Orca's Checks panel and pull request tab.
 
 ## Requirements
 
-Orca 1.4.259 or newer, `git`, and Claude Code (`claude`) installed and signed in. The workspace
-must be on this computer. The pull request features need the forge's CLI signed in, `gh` for GitHub or `glab` for GitLab; without
-it the review works as before, on the branch alone.
+Orca 1.4.259 or newer, `git`, and one supported reviewer CLI installed and signed in: Claude Code
+(`claude`), Pi (`pi`), OpenCode v2 (`opencode`), Antigravity CLI (`agy`), or Devin CLI (`devin`).
+The fixing and question-answering agent can be any agent Orca launches. The workspace must be on
+this computer. The pull request features need the forge's CLI signed in, `gh` for GitHub or `glab`
+for GitLab; without it the review works as before, on the branch alone.
 
 ## Load it
 
@@ -80,8 +82,19 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 1. The worker runs `git diff` against the merge base with the base branch (the remote's default
    branch unless you set one) and adds untracked files. Lockfiles, binary files and files with more
    than 1,500 changed lines are listed but not shown.
-2. It asks Claude Code, headless, in the workspace: `claude -p` with only `Read`, `Grep` and
-   `Glob`, no shell, no MCP servers, no hooks or project settings, no saved session.
+2. It asks the reviewer CLI you chose in Settings, headless, in the workspace. Each backend has
+   its own adapter for invocation, output decoding and read-only restriction; the prompt, diff
+   validation, findings, fixing and re-check loop are agent-independent. Claude Code is limited to
+   `Read`, `Grep` and `Glob` with no shell, MCP servers, hooks, project settings or saved session.
+   Pi is limited to `read`, `grep`, `find` and `ls` with MCP, extensions, skills, prompt templates,
+   context files and session persistence disabled. OpenCode runs standalone with project
+   configuration disabled and a plugin-owned inline reviewer agent that denies every action except
+   local read, glob, grep and list. Antigravity and Devin run in a temporary shadow view of the
+   workspace: the same files, but outside the repository and without root agent configuration, so
+   project hooks, MCP servers and project instructions are not discovered. Antigravity uses
+   stream-json input with session-scoped permissions that deny writes, commands, network access,
+   MCP and unsandboxed execution. Devin uses a plugin-owned permission file that denies execution,
+   edits, writes, fetches, MCP tools and subagents.
    The first review and every **Review again** are full reviews: the reviewer is asked to read
    the changed files and their callers and to report every problem it can show with a failing
    input.
@@ -122,14 +135,19 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 
 ## Settings
 
-Reviewer model, fixing agent (default `claude`), fixing model (when the fixing agent is Claude
-Code; empty uses the reviewer model), base branch, fix rounds, extra review instructions, and
-verification command. The verification command runs exactly as typed in every reviewed workspace,
-so set it to a command you already trust for the repositories you review.
+Reviewer agent (`claude`, `pi`, `opencode`, `agy`/`antigravity` or `devin`; default `claude`),
+reviewer model in that CLI's own model syntax, fixing/ask agent (default `claude`), fixing model
+where the launch supports it (currently Claude Code and Devin; empty inherits the reviewer model only when reviewer
+and fixing agent are the same), base branch, fix rounds, extra
+review instructions, and verification command. The verification command runs exactly as typed in
+every reviewed workspace, so set it to a command you already trust for the repositories you review.
 
 ## Limits
 
-- The reviewer is Claude Code only. The fixing agent can be any agent Orca launches.
+- Headless reviewers are limited to Claude Code, Pi, OpenCode, Antigravity CLI and Devin CLI;
+  other Orca agents can still fix findings and answer questions. Backend adapters are small and
+  capability-based: adding a reviewer means adding its invocation, read-only enforcement and
+  output decoding, not changing the review or fix logic.
 - Findings are an agent's reading of the diff: check them before you act. The fix prompt is built
   from those findings, so a fix only starts when you press the button (and continues only within
   the fix rounds you set).
@@ -143,6 +161,10 @@ so set it to a command you already trust for the repositories you review.
 - The verification command is only objective evidence for the command you configured; it is not a
   proof that the whole change is correct.
 - Workspaces on SSH hosts or paired servers are refused.
+- The exact read-only guarantees are the guarantees of the selected CLI's permission system. Keep
+  reviewer CLIs current: older versions may lack the headless, inline-configuration or permission
+  flags an adapter uses (OpenCode support is v2-style), and should fail rather than silently run
+  with more access.
 
 ## Measuring the loop
 
@@ -160,7 +182,7 @@ which the plugin would flag whenever it reviews this repository itself.
 - **One run is the real loop**: review, a headless fixer on every open bug and warning, re-check,
   up to three reviews. It calls the plugin's own prompt and reply-checking code (`src/guide.ts`),
   so a prompt change is exactly what gets measured.
-- **Pinned model**: reviewer and fixer run on Claude Sonnet at medium effort.
+- **Pinned model**: the measured reviewer and fixer ran on Claude Sonnet at medium effort; the benchmark harness is model-specific even though the plugin is not.
 - **Mechanical scoring**: a finding is matched to a seeded bug by file, place and key words. A
   finding raised after the first review is classed as a missed seeded bug, a problem with the
   fixer's own change, a repeat of an earlier finding, or a remark on unchanged code. Scoring

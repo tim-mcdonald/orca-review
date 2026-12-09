@@ -44,16 +44,16 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd === 'git') return realRun(cmd, args, options)
-    if (cmd !== 'claude') return NONE
+    if (cmd !== 'pi') return NONE
     prompts.push(options?.input ?? '')
     reviewerArgs = args
-    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(replies.shift()) }), stderr: '' }
+    return { code: 0, stdout: JSON.stringify(replies.shift()), stderr: '' }
   }
   const launchEvent = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree' as const, command: 'claude', env: {} }
   let duringLaunch: ReturnType<Awaited<ReturnType<typeof mountWorker>>['hooks']['fire']> | undefined
   let hooked: Awaited<ReturnType<typeof mountWorker>> | undefined
   const host = mockHost({
-    settings: { model: 'opus', fixModel: 'sonnet' },
+    settings: { model: 'opus', fixModel: 'sonnet', reviewerAgent: 'pi' },
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
       'workspace.list': {
@@ -107,6 +107,7 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     })
     // The reviewer keeps its own model.
     assert.equal(reviewerArgs[reviewerArgs.indexOf('--model') + 1], 'opus')
+    assert.ok(reviewerArgs.includes('--no-mcp'))
     const other = await worker.hooks.fire('agent.launch.before', launchEvent)
     assert.deepEqual(other, { kind: 'continue', event: launchEvent })
     assert.match(launch.prompt, /F1 \[bug\] b\.ts:1: Divides by zero/)
