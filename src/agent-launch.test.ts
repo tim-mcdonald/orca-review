@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { launchAgentWithPreferences } from './agent-launch'
+import { launchAgentWithPreferences, readAgentCatalog } from './agent-launch'
+import { exec } from './git'
 
 function fakeHost(hasCatalog: boolean) {
   const calls: { method: string; params: Record<string, unknown> }[] = []
@@ -59,4 +60,34 @@ test('passes model and effort only when the host exposes the agent catalog API',
     effort: 'high'
   })
   assert.deepEqual(legacy.calls.at(-1)?.params, { workspaceId: 'w1', agent: 'codex', prompt: 'fix' })
+})
+
+test('falls back to the Orca CLI for installed agents on older hosts', async () => {
+  const realRun = exec.run
+  const commands: string[][] = []
+  exec.run = async (cmd, args) => {
+    commands.push([cmd, ...args])
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        result: { agents: [{ id: 'codex', name: 'Codex', default: true }] }
+      }),
+      stderr: ''
+    }
+  }
+  try {
+    const legacy = fakeHost(false)
+    assert.deepEqual(await readAgentCatalog(legacy.orca, 'w1', '/repo'), [
+      {
+        id: 'codex',
+        name: 'Codex',
+        default: true,
+        launch: { surfaces: ['terminal'], model: 'none', effort: false, modelCatalog: 'none' }
+      }
+    ])
+    assert.deepEqual(commands[0], ['orca', 'agent', 'installed', '--worktree', 'path:/repo', '--json'])
+  } finally {
+    exec.run = realRun
+  }
 })

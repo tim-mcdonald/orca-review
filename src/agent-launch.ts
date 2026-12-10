@@ -1,6 +1,7 @@
-// Host API 1.11's agent catalog and launch preferences, behind explicit feature detection:
-// `agent.launch` itself is old, so its new optional model/effort fields cannot be feature-checked by name.
+// Agent catalog reads and launch preferences. Newer Orcas expose them through the plugin host API;
+// the CLI can still answer the installed-agent list on older hosts, but not launch preferences.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { exec } from './git'
 
 export type AgentCatalogEntry = {
   id: string
@@ -50,11 +51,53 @@ const record = (value: unknown): Record<string, unknown> | null =>
   typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 
+const cliCatalogCache = new Map<string, { at: number; agents: AgentCatalogEntry[] | null }>()
+
+async function readCliAgentCatalog(workspacePath: string): Promise<AgentCatalogEntry[] | null> {
+  const cached = cliCatalogCache.get(workspacePath)
+  if (cached && Date.now() - cached.at < 60_000) return cached.agents
+  const answer = await exec
+    .run('orca', ['agent', 'installed', '--worktree', `path:${workspacePath}`, '--json'], { timeoutMs: 15_000 })
+    .catch(() => null)
+  if (!answer || answer.code !== 0) {
+    cliCatalogCache.set(workspacePath, { at: Date.now(), agents: null })
+    return null
+  }
+  let outer: unknown
+  try {
+    outer = JSON.parse(answer.stdout)
+  } catch {
+    cliCatalogCache.set(workspacePath, { at: Date.now(), agents: null })
+    return null
+  }
+  const result = record(record(outer)?.result)
+  const agents = (Array.isArray(result?.agents) ? result.agents : []).flatMap((row) => {
+    const value = record(row)
+    const id = text(value?.id)
+    if (!value || !id) return []
+    return [
+      {
+        id,
+        name: text(value.name) || id,
+        default: value.default === true,
+        // The CLI fallback does not describe launch preferences; terminal is the only surface
+        // older plugin hosts can launch, so model and effort stay unknown rather than implied.
+        launch: { surfaces: ['terminal' as const], model: 'none' as const, effort: false, modelCatalog: 'none' as const }
+      }
+    ]
+  })
+  cliCatalogCache.set(workspacePath, { at: Date.now(), agents })
+  return agents
+}
+
 export async function readAgentCatalog(
   orca: OrcaWorkerApi,
-  workspaceId: string
+  workspaceId: string,
+  workspacePath?: string
 ): Promise<AgentCatalogEntry[] | null> {
-  if (!hasAgentLaunchCatalog(orca)) return null
+  if (!hasAgentLaunchCatalog(orca)) {
+    return workspacePath ? await readCliAgentCatalog(workspacePath).catch(() => null) : null
+  }
   const answer = record(await host(orca).call('agents.catalog', { workspaceId }))
   return (Array.isArray(answer?.agents) ? answer.agents : []).flatMap((row) => {
     const value = record(row)

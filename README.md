@@ -153,9 +153,11 @@ launch supports them (empty inherits the reviewer model only when reviewer and f
 the same), base branch, fix rounds, extra review instructions, and verification command. The verification command runs exactly as typed in every
 reviewed workspace, so set it to a command you already trust for the repositories you review.
 
-When Orca exposes its agent catalog to plugins, the Review panel also has a collapsed **Agent
-preferences** picker with the installed agents, models and reasoning efforts Orca reports. Older
-Orcas keep the same text settings and the model fallbacks above.
+The Review panel has a collapsed **Agent preferences** picker when it can inventory installed
+agents. Newer Orcas expose models and reasoning efforts through the plugin host API too. On older
+Orcas the panel can still use `orca agent installed --json` to offer the installed agent choices,
+but model and effort stay in the text settings because those hosts cannot carry them through
+`agent.launch`.
 
 ## Limits
 

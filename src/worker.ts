@@ -557,12 +557,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   handle('review.agentOptions', async ({ workspaceId, agents: wanted }) => {
     const ws = await workspaceOf(orca, workspaceId)
-    if (!hasAgentLaunchCatalog(orca)) return { supported: false, agents: [], models: {} }
-    const agents = (await readAgentCatalog(orca, ws.id)) ?? []
+    const agents = (await readAgentCatalog(orca, ws.id, ws.path)) ?? []
+    if (agents.length === 0) return { supported: false, agents: [], models: {} }
     const names = [...new Set((Array.isArray(wanted) ? wanted : []).filter((a): a is string => typeof a === 'string' && a.length > 0))]
-    const rows = await Promise.all(
-      names.map(async (agent) => [agent, await readAgentModels(orca, ws.id, agent).catch(() => null)] as const)
-    )
+    const rows = hasAgentLaunchCatalog(orca)
+      ? await Promise.all(
+          names.map(async (agent) => [agent, await readAgentModels(orca, ws.id, agent).catch(() => null)] as const)
+        )
+      : []
     return { supported: true, agents, models: Object.fromEntries(rows.flatMap(([agent, models]) => (models ? [[agent, models]] : []))) }
   })
 
