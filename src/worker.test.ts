@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { exec } from './git'
 import { REVIEW_FILE, type Review } from './protocol'
+import { TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY, terminalTiming } from './terminal-reviewer'
 import * as main from './worker'
 
 /** What `gh` and Orca's CLI answer where a test fakes no pull request: the tests never reach the network or the running Orca. */
@@ -44,16 +45,16 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
   const realRun = exec.run
   exec.run = async (cmd, args, options) => {
     if (cmd === 'git') return realRun(cmd, args, options)
-    if (cmd !== 'claude') return NONE
+    if (cmd !== 'pi') return NONE
     prompts.push(options?.input ?? '')
     reviewerArgs = args
-    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(replies.shift()) }), stderr: '' }
+    return { code: 0, stdout: JSON.stringify(replies.shift()), stderr: '' }
   }
   const launchEvent = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree' as const, command: 'claude', env: {} }
   let duringLaunch: ReturnType<Awaited<ReturnType<typeof mountWorker>>['hooks']['fire']> | undefined
   let hooked: Awaited<ReturnType<typeof mountWorker>> | undefined
   const host = mockHost({
-    settings: { model: 'opus', fixModel: 'sonnet' },
+    settings: { model: 'opus', fixModel: 'sonnet', reviewerAgent: 'pi' },
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
       'workspace.list': {
@@ -107,6 +108,7 @@ test('reviews the diff, sends a finding to an agent, and re-checks when the agen
     })
     // The reviewer keeps its own model.
     assert.equal(reviewerArgs[reviewerArgs.indexOf('--model') + 1], 'opus')
+    assert.ok(reviewerArgs.includes('--no-mcp'))
     const other = await worker.hooks.fire('agent.launch.before', launchEvent)
     assert.deepEqual(other, { kind: 'continue', event: launchEvent })
     assert.match(launch.prompt, /F1 \[bug\] b\.ts:1: Divides by zero/)
@@ -547,6 +549,57 @@ test('runs objective verification and remembers dismissals across manual reviews
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
+    exec.run = realRun
+  }
+})
+
+
+test('runs any Orca agent through the explicit terminal reviewer backend', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : NONE)
+  const timing = { ...terminalTiming }
+  terminalTiming.pollMs = 0
+  terminalTiming.stableMs = 0
+  const reply = {
+    summary: 'Adds b.',
+    groups: [{ title: 'New file', explanation: 'Adds b.', hunks: ['h2'] }],
+    findings: [{ severity: 'bug', title: 'Divides by zero', detail: 'Infinity', file: 'b.ts', line: 1 }]
+  }
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': (params: { agent: string; prompt?: string }) => {
+        if (params.agent === 'codex') writeFileSync(join(dir, TERMINAL_REVIEWER_REPLY), JSON.stringify(reply))
+        return { terminalId: 't-review' }
+      },
+      'agents.list': { agents: [{ terminalId: 't-review', title: null, agent: 'codex', state: 'done', stateStartedAt: 0 }] },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal(read().state, 'ready')
+    assert.equal(read().summary, 'Adds b.')
+    assert.deepEqual(read().findings.map((f) => [f.file, f.line]), [['b.ts', 1]])
+    const launches = host.callsOf('agent.launch') as { agent: string; prompt: string }[]
+    assert.equal(launches.length, 1)
+    assert.equal(launches[0]?.agent, 'codex')
+    assert.ok((launches[0]?.prompt.length ?? 4097) < 4096)
+    assert.match(launches[0]?.prompt ?? '', /only file you may create or overwrite/)
+    assert.equal((launches[0]?.prompt ?? '').includes('<diff>'), false)
+    assert.match(readFileSync(join(dir, TERMINAL_REVIEWER_PROMPT), 'utf8'), /<diff>/)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    Object.assign(terminalTiming, timing)
     exec.run = realRun
   }
 })
