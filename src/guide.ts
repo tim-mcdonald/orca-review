@@ -80,23 +80,35 @@ export function rememberDismissed(memory: readonly DismissedPattern[], finding: 
   return [item, ...memory.filter((m) => claim(m.file, m.title) !== key)].slice(0, 50)
 }
 
+const TEST_PATH = /(^|[\\/])(__tests__|__snapshots__|tests?|specs?|e2e|fixtures?|testdata)[\\/]|[._-](test|spec)s?\.[^\\/]+$|_test\.go$|\.snap$/i
+const DOC_PATH = /\.(md|mdx|rst|adoc|txt)$/i
+
+/** 0 code (including config and infrastructure, which is often the change itself), 1 tests, 2 prose docs. */
+export const fileTier = (path: string): number => (TEST_PATH.test(path) ? 1 : DOC_PATH.test(path) ? 2 : 0)
+
 /** `lastHunks`: the diff the last finished review read. With it, this is a re-check of what changed since. */
 function promptParts(review: Pick<Review, 'hunks'>, lastHunks?: readonly Hunk[]) {
   const fresh = lastHunks && changedRows(lastHunks, review.hunks)
   const shown: string[] = []
   const unshown: string[] = []
+  const bodies = new Map(review.hunks.map((h) => [h.id, hunkText(h, fresh?.get(h.id))]))
+  // The budget goes to what most needs review: a re-check's changed rows, then code, then tests, then docs.
+  // The sort is stable, so a file's hunks stay together and in order.
+  const rank = (h: Hunk): number => (fresh?.get(h.id)?.size ? 0 : 1 + fileTier(h.file))
+  const fits = new Set<string>()
   let used = 0
-  let promptHunks = 0
-  for (const h of review.hunks) {
-    const body = hunkText(h, fresh?.get(h.id))
-    if (used + body.length > DIFF_BUDGET) unshown.push(`${h.id} ${h.file} (new lines from ${h.newStart})`)
-    else {
-      used += body.length
-      promptHunks++
-      shown.push(body)
-    }
+  for (const h of [...review.hunks].sort((a, b) => rank(a) - rank(b))) {
+    const size = bodies.get(h.id)?.length ?? 0
+    if (used + size > DIFF_BUDGET) continue
+    used += size
+    fits.add(h.id)
   }
-  return { fresh, shown, unshown, promptHunks, deferredHunks: unshown.length }
+  // Shown in diff order, so the reviewer reads each file top to bottom.
+  for (const h of review.hunks) {
+    if (fits.has(h.id)) shown.push(bodies.get(h.id) ?? '')
+    else unshown.push(`${h.id} ${h.file} (new lines from ${h.newStart})`)
+  }
+  return { fresh, shown, unshown, promptHunks: fits.size, deferredHunks: unshown.length }
 }
 
 /** Mechanical review-input coverage: what was shown, deferred by budget, or excluded before any model judgment. */

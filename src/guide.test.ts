@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
+import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fileTier, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
 import { SCHEMA, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
@@ -481,4 +481,26 @@ test('collection gaps are coverage gaps and mode changes are shown to the review
   const prompt = reviewPrompt(r, '')
   assert.match(prompt, /<file_metadata-[0-9a-f]{16}>[\s\S]*run\.sh: mode 100644 -> 100755[\s\S]*<\/file_metadata-[0-9a-f]{16}>/)
   assert.match(prompt, /<skipped_files-[0-9a-f]{16}>[\s\S]*missing\.ts \(unreviewed: collection limit\)/)
+})
+
+test('the prompt budget goes to code before tests and docs, and shows hunks in diff order', () => {
+  // Each hunk is about 65K characters: only two of the four fit in the budget.
+  const big = (id: string, file: string) => ({ id, file, oldStart: 1, newStart: 1, lines: Array.from({ length: 1500 }, (_, i) => `+line ${i} of ${file} padded`) })
+  const hunks = [big('h1', 'README.md'), big('h2', 'src/a.test.ts'), big('h3', 'src/b.ts'), big('h4', 'src/worker.ts')]
+  const files = hunks.map((h) => ({ path: h.file, status: 'modified' as const, adds: 1500, dels: 0, hunks: [h.id] }))
+  const r = review({ files, hunks })
+  assert.deepEqual([coverageOf(r).promptHunks, coverageOf(r).deferredHunks], [2, 2])
+  const prompt = reviewPrompt(r, '')
+  assert.ok(prompt.indexOf('line 0 of src/b.ts') < prompt.indexOf('line 0 of src/worker.ts'))
+  assert.ok(!prompt.includes('line 0 of README.md') && !prompt.includes('line 0 of src/a.test.ts'))
+  assert.match(prompt, /h1 README\.md[\s\S]*h2 src\/a\.test\.ts/)
+  // A re-check's changed rows outrank everything, even in a test file.
+  const recheck = reviewPrompt(r, '', [{ ...hunks[1], lines: ['+old'] }, hunks[2], hunks[3], hunks[0]])
+  assert.ok(recheck.includes('line 0 of src/a.test.ts'))
+})
+
+test('fileTier tells code from tests and docs, on any path separator', () => {
+  for (const p of ['src/worker.ts', 'main.tf', 'deploy/values.yaml', 'Dockerfile', 'src/contest.ts', 'latest/x.go']) assert.equal(fileTier(p), 0, p)
+  for (const p of ['src/a.test.ts', 'src/a.spec.tsx', 'tests/x.py', 'pkg/x_test.go', 'src\\__tests__\\x.js', 'a/__snapshots__/x.snap', 'test_helpers/x.rb'.replace('test_helpers', 'test')]) assert.equal(fileTier(p), 1, p)
+  for (const p of ['README.md', 'docs/guide.mdx', 'NOTES.txt']) assert.equal(fileTier(p), 2, p)
 })
