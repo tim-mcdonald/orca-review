@@ -1258,15 +1258,23 @@ test('a missing key, a bad format and a missing file are told apart', async () =
     assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
     resign((r) => { r.findings = [] })
     assert.equal((await worker.request('review.state')).review?.round, 1)
-    // A rejected file is not silently replaced by a new review.
+    // Reading a rejected file never replaces it; asking for a new review does, carrying nothing over.
     resign((r) => { r.round = 0 })
-    await assert.rejects(worker.request('review.run', {}), /does not match/)
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
     assert.equal(JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')).round, 0)
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal((await worker.request('review.state')).review?.reviewRejected, undefined)
+    assert.equal((await worker.request('review.state')).review?.round, 1)
     // Same file, a host that has lost the key.
     resign((r) => { r.round = 1 })
-    const lost = mockHost({ results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'statusBar.update': { ok: true } } })
+    const lost = mockHost({ results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'statusBar.update': { ok: true }, 'editor.open': { opened: true } } })
     const other = await mountWorker(main, { host: lost })
     assert.match((await other.request('review.state')).review?.reviewRejected ?? '', /key that signs/)
+    // The upgrade path: Review again on a host without the key signs a fresh review with a new one.
+    await other.request('review.run', {})
+    await main.settled()
+    assert.equal((await other.request('review.state')).review?.reviewRejected, undefined)
     await other.deactivate()
     unlinkSync(join(dir, REVIEW_FILE))
     assert.equal((await worker.request('review.state')).review, null)

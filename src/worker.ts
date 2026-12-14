@@ -189,7 +189,12 @@ function validReview(review: unknown, ws: Workspace): review is Review {
 type StoredReview = Review & { integrity?: string }
 
 /** A review file exists but cannot be trusted: its callers tell the person instead of treating it as "no review". */
-export class ReviewRejected extends Error {}
+export class ReviewRejected extends Error {
+  /** False when the failure may be transient (a read error), so replacing the file could lose a good review. */
+  constructor(text: string, readonly replaceable = true) {
+    super(text)
+  }
+}
 
 async function integritySecret(orca: OrcaWorkerApi, ws: Workspace, create: boolean): Promise<string | null> {
   const key = integrityStorageKey(ws.id)
@@ -213,7 +218,7 @@ const sameTag = (a: string, b: string): boolean => {
   return x.length === y.length && timingSafeEqual(x, y)
 }
 
-const REJECTED = 'The review file is not trusted, so it was left as it is: delete .orca/review-loop/review.json to start a new review.'
+const REJECTED = 'It was left as it is: choose Review again to replace it with a new review.'
 
 /** The saved review, or null when there is none. A file that exists but fails any check throws ReviewRejected. */
 async function load(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> {
@@ -222,7 +227,7 @@ async function load(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> 
     text = await readFile(join(ws.path, REVIEW_FILE), 'utf8')
   } catch (e) {
     if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return null
-    throw new ReviewRejected(`The review file could not be read (${message(e)}). ${REJECTED}`)
+    throw new ReviewRejected(`The review file could not be read (${message(e)}); it was left as it is.`, false)
   }
   let stored: StoredReview
   try {
@@ -231,7 +236,7 @@ async function load(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> 
     throw new ReviewRejected(`The review file is not valid JSON. ${REJECTED}`)
   }
   const secret = await integritySecret(orca, ws, false).catch((e: unknown) => {
-    throw new ReviewRejected(`The review key could not be read (${message(e)}); the review was not changed.`)
+    throw new ReviewRejected(`The review key could not be read (${message(e)}); the review was not changed.`, false)
   })
   if (!secret) throw new ReviewRejected(`The key that signs this workspace's review is missing. ${REJECTED}`)
   if (typeof stored?.integrity !== 'string') throw new ReviewRejected(`The review file is unsigned. ${REJECTED}`)
@@ -240,6 +245,14 @@ async function load(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> 
   if (!validReview(unsigned, ws)) throw new ReviewRejected(`The review file does not match this plugin's format. ${REJECTED}`)
   return unsigned
 }
+
+/** For an explicit new review only: an untrusted file is replaced, and nothing in it is carried over. */
+const loadOrDiscard = (orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> =>
+  load(orca, ws).catch((e: unknown) => {
+    if (!(e instanceof ReviewRejected) || !e.replaceable) throw e
+    orca.log(`review in ${ws.name}: replacing an untrusted review file: ${e.message}`)
+    return null
+  })
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
 
@@ -373,7 +386,7 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
   starting.add(ws.id)
   try {
     // A fresh review would drop the fix state and read half-edited code: the re-check runs when the agent is done.
-    if (fixRound === 0 && (await load(orca, ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
+    if (fixRound === 0 && (await loadOrDiscard(orca, ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
     await start(orca, ws, fixRound)
   } catch (e) {
     // A re-check that never started cleared nothing: give the fix's findings back, or they stay
@@ -410,7 +423,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   // The diff reads can be slow. Load and replace the prior review only inside the workspace's
   // mutation chain, so a refresh or comment saved meanwhile cannot overwrite this new review or be lost by it.
   const { started, carried } = await serialized(ws, async () => {
-    const previous = await load(orca, ws)
+    const previous = await (fixRound === 0 ? loadOrDiscard(orca, ws) : load(orca, ws))
     // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
     const carried = previous?.branch === diff.branch ? previous : null
     const round = (carried?.round ?? 0) + 1
