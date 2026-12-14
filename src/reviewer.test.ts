@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { assert, test } from 'orca/testing'
 import * as ts from 'typescript'
 import { exec, type RunOptions, type RunResult } from './git'
-import { askReviewer, reviewerAgent } from './reviewer'
+import { askReviewer, claudeSupportsRestricted, resetClaudeProbe, reviewerAgent, shadowLimits, shadowWorkspace, staleMs } from './reviewer'
 import { UNCONFINED_REVIEWERS } from './protocol'
 
 
@@ -33,9 +33,11 @@ test('normalizes reviewer agent names and rejects unsupported ones', () => {
 
 test('claude runs headless with confined read tools and decodes the result envelope', async () => {
   let seen: { args: string[]; input?: string } | undefined
+  resetClaudeProbe()
   await fake(
     (cmd, args, options) => {
       assert.equal(cmd, 'claude')
+      if (args[0] === '--help') return { code: 0, stdout: '  --restricted  Restricted mode', stderr: '' }
       seen = { args, input: options?.input }
       return { code: 0, stdout: JSON.stringify({ type: 'result', result: '{"summary":"ok"}' }), stderr: '' }
     },
@@ -347,4 +349,64 @@ test('shadow workspace skips generated dirs, nested customizations stay, links a
   rmSync(dir, { recursive: true, force: true })
   rmSync(outside, { recursive: true, force: true })
   assert.deepEqual(UNCONFINED_REVIEWERS, ['devin'])
+})
+
+test('claude falls back to allowedTools and user settings when --restricted is unsupported', async () => {
+  let seen: string[] = []
+  resetClaudeProbe()
+  await fake(
+    (_cmd, args) => {
+      if (args[0] === '--help') return { code: 0, stdout: '  --tools <tools...>', stderr: '' }
+      seen = args
+      return { code: 0, stdout: JSON.stringify({ type: 'result', result: 'ok' }), stderr: '' }
+    },
+    async () => {
+      assert.equal(await askReviewer('/repo', 'p', '', 'claude'), 'ok')
+      assert.equal(await claudeSupportsRestricted(), false)
+    }
+  )
+  resetClaudeProbe()
+  assert.equal(seen.includes('--restricted'), false)
+  assert.deepEqual(seen.slice(seen.indexOf('--allowedTools'), seen.indexOf('--allowedTools') + 4), ['--allowedTools', 'Read,Glob', '--setting-sources', 'user'])
+})
+
+test('mirror keeps nested build/vendor dirs, skips root-level generated trees, and enforces caps', async () => {
+  const dir = workspace()
+  for (const d of ['src/build', 'vendor', 'node_modules', 'pkg/node_modules']) mkdirSync(join(dir, d), { recursive: true })
+  for (const f of ['src/build/x.ts', 'vendor/v.go', 'node_modules/n.js', 'pkg/node_modules/n.js']) writeFileSync(join(dir, f), 'x\n')
+  const parent = mkdtempSync(join(tmpdir(), 'review-loop-shadow-'))
+  const shadow = await shadowWorkspace(dir, parent)
+  assert.ok(existsSync(join(shadow, 'src/build/x.ts')))
+  assert.equal(existsSync(join(shadow, 'vendor')), false)
+  assert.equal(existsSync(join(shadow, 'node_modules')), false)
+  assert.equal(existsSync(join(shadow, 'pkg/node_modules')), false)
+
+  const real = { ...shadowLimits }
+  shadowLimits.files = 1
+  try {
+    await assert.rejects(shadowWorkspace(dir, mkdtempSync(join(tmpdir(), 'review-loop-shadow-'))), /too large to mirror/)
+  } finally {
+    Object.assign(shadowLimits, real)
+  }
+  shadowLimits.bytes = 1
+  try {
+    await assert.rejects(shadowWorkspace(dir, mkdtempSync(join(tmpdir(), 'review-loop-shadow-'))), /too large to mirror/)
+  } finally {
+    Object.assign(shadowLimits, real)
+  }
+})
+
+test('stale temp directories are swept on the next review', async () => {
+  const old = mkdtempSync(join(tmpdir(), 'review-loop-agent-'))
+  const realMs = staleMs.value
+  staleMs.value = -1
+  try {
+    await fake(
+      () => ({ code: 0, stdout: 'ok', stderr: '' }),
+      () => askReviewer('/repo', 'p', '', 'agy')
+    ).catch(() => undefined)
+  } finally {
+    staleMs.value = realMs
+  }
+  assert.equal(existsSync(old), false)
 })

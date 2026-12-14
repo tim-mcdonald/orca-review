@@ -14,6 +14,7 @@ test('credential paths cover git config, terraform, kube and cloud files at any 
     '.docker/config.json',
     'kubeconfig',
     'creds/Credentials.json',
+    'creds/credentials.yml',
     'gcp/service-account-prod.json',
     'certs/server.key',
     'certs/server.pem'
@@ -22,6 +23,6 @@ test('credential paths cover git config, terraform, kube and cloud files at any 
 })
 
 test('templates and public certificates stay reviewable', () => {
-  for (const p of ['.env.example', 'app/.env.sample', 'prod.tfvars.template', 'certs/ca.crt', 'src/a.ts', 'service-account.md'])
+  for (const p of ['.env.example', 'app/.env.sample', 'prod.tfvars.template', 'certs/ca.crt', 'src/a.ts', 'service-account.md', 'src/credentials.ts', 'auth/credentials.go'])
     assert.equal(credentialPath(p), false, p)
 })

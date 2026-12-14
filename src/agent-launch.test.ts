@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { launchAgentWithPreferences, readAgentCatalog } from './agent-launch'
+import { launchAgentWithPreferences, readAgentCatalog, resolveAgentId } from './agent-launch'
 import { exec } from './git'
 
 function fakeHost(hasCatalog: boolean) {
@@ -137,4 +137,34 @@ test('says the agent may still be running when the stray terminal cannot be foun
     launchAgentWithPreferences(modern.orca, { workspaceId: 'w1', agent: 'codex' }),
     /may still be running/
   )
+})
+
+test('resolveAgentId matches the catalog case-insensitively and passes unknown ids through', async () => {
+  const orca = {
+    host: {
+      has: () => true,
+      call: async () => ({ agents: [{ id: 'Cursor-Agent', name: 'Cursor', launch: { surfaces: ['terminal'], model: 'none' } }] })
+    }
+  } as unknown as OrcaWorkerApi
+  assert.equal(await resolveAgentId(orca, 'w1', 'cursor-agent'), 'Cursor-Agent')
+  assert.equal(await resolveAgentId(orca, 'w1', 'other'), 'other')
+  assert.equal(await resolveAgentId(fakeHost(false).orca, 'w1', 'Codex'), 'Codex')
+})
+
+test('closes the one new terminal when Orca does not name the launched terminal', async () => {
+  const calls: string[] = []
+  let listed = 0
+  const orca = {
+    host: {
+      has: () => false,
+      call: async (method: string, params: Record<string, unknown>) => {
+        calls.push(method)
+        if (method === 'agents.list') return { agents: listed++ === 0 ? [] : [{ terminalId: 'new1', agent: 'codex' }] }
+        if (method === 'terminal.close') assert.equal(params.terminalId, 'new1')
+        return {}
+      }
+    }
+  } as unknown as OrcaWorkerApi
+  await assert.rejects(launchAgentWithPreferences(orca, { workspaceId: 'w1', agent: 'codex' }), /stray terminal was closed/)
+  assert.ok(calls.includes('terminal.close'))
 })

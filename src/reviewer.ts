@@ -34,20 +34,21 @@ const WORKSPACE_CUSTOMIZATIONS = new Set([
 ])
 
 // Generated or vendored trees: large, not review input, and the usual cause of oversized mirrors.
-const SHADOW_SKIP = new Set(['node_modules', 'dist', 'build', '.next', 'target', 'vendor', '__pycache__', '.venv', '.cache', '.terraform', 'coverage'])
-const SHADOW_MAX_FILES = 20_000
-const SHADOW_MAX_BYTES = 200 * 1024 * 1024
+// Never source at any depth, versus top-level only: src/build or a Go vendor/ dir must stay readable.
+const SHADOW_SKIP_ANYWHERE = new Set(['node_modules', '__pycache__', '.venv', '.terraform'])
+const SHADOW_SKIP_ROOT = new Set(['dist', 'build', '.next', 'target', 'vendor', '.cache', 'coverage'])
+export const shadowLimits = { files: 20_000, bytes: 200 * 1024 * 1024 }
 const TEMP_PREFIX = 'review-loop-agent-'
-const STALE_MS = 6 * 60 * 60_000
+export const staleMs = { value: 6 * 60 * 60_000 }
 
 /** Removes temp directories left by a worker that died before its cleanup ran. */
-async function sweepStale(): Promise<void> {
+export async function sweepStale(): Promise<void> {
   const root = tmpdir()
   for (const name of await readdir(root).catch(() => [] as string[])) {
     if (!name.startsWith(TEMP_PREFIX)) continue
     const dir = join(root, name)
     const info = await stat(dir).catch(() => undefined)
-    if (info && Date.now() - info.mtimeMs > STALE_MS) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    if (info && Date.now() - info.mtimeMs > staleMs.value) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
@@ -57,7 +58,7 @@ async function sweepStale(): Promise<void> {
  * a read path outside the workspace, and credential files are absent rather than merely denied.
  * Generated trees are skipped and total size is capped so a large repository fails fast and clearly.
  */
-async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
+export async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
   const shadow = join(parent, 'workspace')
   await mkdir(shadow)
   let files = 0
@@ -65,7 +66,7 @@ async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
   const mirror = async (source: string, target: string, parts: readonly string[]): Promise<void> => {
     const name = (parts.at(-1) ?? '').toLowerCase()
     // Agent config is discovered at the repository root only.
-    if (credentialPath(parts.join('/')) || SHADOW_SKIP.has(name) || (parts.length === 1 && WORKSPACE_CUSTOMIZATIONS.has(name))) return
+    if (credentialPath(parts.join('/')) || SHADOW_SKIP_ANYWHERE.has(name) || (parts.length === 1 && SHADOW_SKIP_ROOT.has(name)) || (parts.length === 1 && WORKSPACE_CUSTOMIZATIONS.has(name))) return
     const info = await lstat(source).catch(() => undefined)
     if (info?.isDirectory()) {
       await mkdir(target, { recursive: true })
@@ -77,9 +78,9 @@ async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
       try {
         const opened = await handle.stat()
         if (!opened.isFile()) return
-        if (++files > SHADOW_MAX_FILES || (bytes += opened.size) > SHADOW_MAX_BYTES)
+        if (++files > shadowLimits.files || (bytes += opened.size) > shadowLimits.bytes)
           throw new Error(
-            `Workspace is too large to mirror for this reviewer (limit ${SHADOW_MAX_FILES} files / ${SHADOW_MAX_BYTES / 1024 / 1024} MB); use claude or a terminal reviewer`
+            `Workspace is too large to mirror for this reviewer (limit ${shadowLimits.files} files / ${shadowLimits.bytes / 1024 / 1024} MB); use claude or a terminal reviewer`
           )
         await pipeline(handle.createReadStream({ autoClose: false }), createWriteStream(target))
       } finally {
@@ -194,7 +195,19 @@ const CLAUDE_REVIEWER_SETTINGS = {
   }
 }
 
+let restrictedSupport: Promise<boolean> | undefined
+/** Older Claude releases lack --restricted and reject it; probe once and fall back to the settings-source path. */
+export const claudeSupportsRestricted = (): Promise<boolean> =>
+  (restrictedSupport ??= exec
+    .run('claude', ['--help'], { timeoutMs: 30_000 })
+    .then((h) => h.stdout.includes('--restricted'))
+    .catch(() => false))
+export const resetClaudeProbe = (): void => {
+  restrictedSupport = undefined
+}
+
 async function askClaude(cwd: string, prompt: string, model: string): Promise<string> {
+  const restricted = await claudeSupportsRestricted()
   const r = await exec.run(
     'claude',
     [
@@ -207,8 +220,8 @@ async function askClaude(cwd: string, prompt: string, model: string): Promise<st
       '--permission-mode',
       'dontAsk',
       // Restricted mode confines the built-in file tools and ignores user/project customization;
-      // the explicit settings below still load. Older Claude versions fail closed on the flag.
-      '--restricted',
+      // the explicit settings below still load. Older versions get the equivalent allow list and sources.
+      ...(restricted ? ['--restricted'] : ['--allowedTools', READ_ONLY_TOOLS, '--setting-sources', 'user']),
       '--strict-mcp-config',
       '--settings',
       JSON.stringify(CLAUDE_REVIEWER_SETTINGS),
