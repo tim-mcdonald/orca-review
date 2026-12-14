@@ -52,8 +52,11 @@ button.link.plain { font: 500 13px/1.5 var(--orca-font-sans, system-ui); color: 
 .form { display: grid; gap: 10px; margin-top: 12px; padding: 12px; border: 1px solid ${BORDER}; border-radius: calc(${RADIUS} + 2px); background: var(--orca-card); }
 .form .seg { justify-self: start; }
 .form-end { display: flex; align-items: center; gap: 6px; }
-.choice { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.choice .title { min-width: 0; overflow-wrap: anywhere; }
+.choice { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.choice input[type="checkbox"] { margin-top: 3px; }
+.choice-main { display: grid; gap: 3px; min-width: 0; }
+.choice .title { min-width: 0; margin-right: 5px; overflow-wrap: anywhere; }
+.choice-detail { color: ${MUTED}; font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border: 1px solid ${BORDER}; border-radius: 999px; font-size: 12px; font-weight: 500; color: ${FG}; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: ${MUTED}; }

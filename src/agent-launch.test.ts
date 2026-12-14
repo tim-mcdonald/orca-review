@@ -91,3 +91,13 @@ test('falls back to the Orca CLI for installed agents on older hosts', async () 
     exec.run = realRun
   }
 })
+
+
+test('refuses a launch answer that does not name its terminal', async () => {
+  const modern = fakeHost(true)
+  modern.orca.host.call = async () => ({ terminalId: '' })
+  await assert.rejects(
+    launchAgentWithPreferences(modern.orca, { workspaceId: 'w1', agent: 'codex', prompt: 'fix' }),
+    /did not name the agent terminal/
+  )
+})

@@ -1,10 +1,12 @@
 // Generic reviewer support through Orca's own agent launches. This is deliberately explicit: it
 // can drive any Orca agent, but unlike the headless adapters it cannot enforce read-only behavior.
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { lstat, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { launchAgentWithPreferences } from './agent-launch'
 import { REVIEW_DIR } from './protocol'
+import { rejectWorkspaceLinks } from './workspace-paths'
 
 export const TERMINAL_REVIEWER_PREFIX = 'terminal:'
 export const TERMINAL_REVIEWER_PROMPT = `${REVIEW_DIR}/reviewer-prompt.md`
@@ -47,9 +49,18 @@ export async function askOrcaTerminalReviewer(
   const dir = join(ws.path, REVIEW_DIR)
   const promptFile = join(ws.path, TERMINAL_REVIEWER_PROMPT)
   const replyFile = join(ws.path, TERMINAL_REVIEWER_REPLY)
+  await rejectWorkspaceLinks(ws.path, ['.orca', REVIEW_DIR, TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY])
   await mkdir(dir, { recursive: true })
   await rm(replyFile, { force: true })
-  await writeFile(promptFile, prompt, 'utf8')
+  // Replace the prompt atomically: even a link planted after the check is replaced, not followed.
+  const tmp = join(dir, `.reviewer-prompt.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
+  try {
+    await writeFile(tmp, prompt, { encoding: 'utf8', flag: 'wx' })
+    await rename(tmp, promptFile)
+  } catch (e) {
+    await unlink(tmp).catch(() => undefined)
+    throw e
+  }
 
   const { terminalId } = await launchAgentWithPreferences(orca, {
     workspaceId: ws.id,
@@ -62,6 +73,8 @@ export async function askOrcaTerminalReviewer(
   let doneSince = 0
   let missingSince = 0
   let seen = false
+  let stableText = ''
+  let stableSince = 0
 
   for (;;) {
     if (Date.now() > deadline) throw new Error(`${agent} timed out before writing ${TERMINAL_REVIEWER_REPLY}`)
@@ -69,7 +82,9 @@ export async function askOrcaTerminalReviewer(
     const row = agents.find((a) => a.terminalId === terminalId)
     // The row can lag the launch, but once listed it only goes away when the terminal closes.
     if (row) seen = true
-    const written = await readFile(replyFile, 'utf8').then((text) => text.trim(), () => '')
+    const stat = await lstat(replyFile).catch(() => null)
+    if (stat && !stat.isFile()) throw new Error(`${TERMINAL_REVIEWER_REPLY} is not a regular file`)
+    const written = stat ? await readFile(replyFile, 'utf8').then((text) => text.trim(), () => '') : ''
     // A closed terminal may still have left its reply behind.
     if (!row && seen) {
       if (written) return written
@@ -79,8 +94,13 @@ export async function askOrcaTerminalReviewer(
     if (row?.state === 'done') {
       const now = Date.now()
       if (!doneSince) doneSince = now
-      // shortcut: the finished terminal stays open; closing it needs terminal:send, a wider grant than this plugin asks for.
-      if (written && now - doneSince >= terminalTiming.stableMs) return written
+      if (written !== stableText) {
+        // Terminal agents often write through a stream or editor integration. The answer is ready
+        // only after its bytes have stayed unchanged for the stability window.
+        stableText = written
+        stableSince = now
+      }
+      if (written && now - Math.max(doneSince, stableSince) >= terminalTiming.stableMs) return written
       if (!written) {
         if (!missingSince) missingSince = now
         if (now - missingSince >= terminalTiming.missingReplyMs)
@@ -89,6 +109,8 @@ export async function askOrcaTerminalReviewer(
     } else {
       doneSince = 0
       missingSince = 0
+      stableText = ''
+      stableSince = 0
     }
     if (terminalTiming.pollMs > 0) await sleep(terminalTiming.pollMs)
   }

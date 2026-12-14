@@ -24,7 +24,11 @@ export type FileDiff = {
   /** Hunk ids, empty when `skipped`. */
   hunks: string[]
   /** Why the file's hunks are not in the review. */
-  skipped?: 'binary' | 'lockfile' | 'large'
+  skipped?: 'binary' | 'lockfile' | 'large' | 'unreviewed'
+  /** Why a file was left unreviewed. */
+  unreviewed?: string
+  /** A permission-mode change, including when it is the file's only change. */
+  modeChange?: { from: string; to: string }
 }
 
 export type Group = { title: string; explanation: string; hunks: string[] }
@@ -45,6 +49,10 @@ export type ReviewCoverage = {
   excludedFiles: number
   /** Files skipped only because their diff is large: real review input the prompt did not cover. */
   largeFiles: number
+  /** Files git or the plugin could not collect at all: real review input the prompt did not cover. */
+  unreviewedFiles: number
+  /** Files whose permission mode changed; mode metadata is shown to the reviewer even when there is no hunk. */
+  modeChanges: number
   /** Changed lines across the diff. */
   changedLines: number
   /** Hunks the reviewer actually placed before missing ones were mechanically grouped; set after its reply. */
@@ -167,6 +175,8 @@ declare module 'orca' {
     'review.open': { input: { workspaceId?: string }; output: { ok: boolean } }
     /** Launches an agent on the open findings (`ids`, or every open bug and warning). */
     'review.fix': { input: { workspaceId?: string; ids?: string[] }; output: { terminalId: string } }
+    /** Stops tracking the fixing agent, closes its terminal when this Orca can, and reopens its findings. */
+    'review.cancelFix': { input: { workspaceId?: string }; output: { ok: boolean } }
     /** Launches an agent with a question about the change, a finding or a hunk, and focuses it. */
     'review.ask': {
       input: { workspaceId: string; question: string; findingId?: string; hunkId?: string }

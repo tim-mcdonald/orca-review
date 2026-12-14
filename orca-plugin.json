@@ -27,22 +27,53 @@
       {
         "id": "review",
         "title": "Review",
-        "extensions": [".orcareview.json"],
+        "extensions": [
+          ".orcareview.json"
+        ],
         "entry": "editor/main.ts",
         "priority": "default",
         "frame": "isolated"
       }
     ],
     "commands": [
-      { "id": "review", "title": "Review Loop: Review this workspace's changes", "when": "workspace" },
-      { "id": "open", "title": "Review Loop: Open review", "when": "workspace" },
-      { "id": "fix", "title": "Review Loop: Fix open findings with an agent", "when": "workspace" }
+      {
+        "id": "review",
+        "title": "Review Loop: Review this workspace's changes",
+        "when": "workspace"
+      },
+      {
+        "id": "open",
+        "title": "Review Loop: Open review",
+        "when": "workspace"
+      },
+      {
+        "id": "fix",
+        "title": "Review Loop: Fix open findings with an agent",
+        "when": "workspace"
+      }
     ],
     "statusBarItems": [
-      { "id": "review", "text": "Review", "icon": "bug", "tooltip": "Review Loop: open this workspace's review", "command": "open" }
+      {
+        "id": "review",
+        "text": "Review",
+        "icon": "bug",
+        "tooltip": "Review Loop: open this workspace's review",
+        "command": "open"
+      }
     ],
-    "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
-    "hooks": [{ "event": "agent.launch.before" }],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      }
+    ],
     "settings": [
       {
         "key": "agent",
@@ -55,7 +86,7 @@
       {
         "key": "reviewerAgent",
         "title": "Reviewer agent",
-        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and is refused for pull requests you did not open. Newer Orcas can apply the configured model and effort to terminal agents.",
+        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter; Devin is not workspace-read-confined (see README). Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and is refused for pull requests you did not open. Newer Orcas can apply the configured model and effort to terminal agents.",
         "type": "string",
         "default": "claude",
         "maxLength": 40
@@ -136,12 +167,29 @@
     ]
   },
   "capabilities": [
-    { "kind": "settings:own" },
-    { "kind": "storage:own" },
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "agent:read" },
-    { "kind": "agent:launch" },
-    { "kind": "notifications:show" }
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "terminal:send"
+    }
   ]
 }

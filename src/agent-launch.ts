@@ -188,5 +188,7 @@ export async function launchAgentWithPreferences(
     ...(params.prompt ? { prompt: params.prompt } : {}),
     ...(supported && model ? { model, ...(params.effort ? { effort: params.effort } : {}) } : {})
   })
-  return { terminalId: text(record(result)?.terminalId) }
+  const terminalId = text(record(result)?.terminalId)
+  if (!terminalId) throw new Error('Orca did not name the agent terminal it launched')
+  return { terminalId }
 }

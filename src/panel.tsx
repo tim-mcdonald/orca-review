@@ -119,7 +119,7 @@ async function choose(key: string, value: string): Promise<void> {
   await refreshAll()
 }
 
-async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<void> {
+async function act(name: 'review.run' | 'review.open' | 'review.fix' | 'review.cancelFix'): Promise<void> {
   set(failure, '')
   try {
     await plugin.request(name, {})
@@ -184,7 +184,7 @@ export default function Panel() {
   const open = all.filter((f) => f.severity !== 'info')
   // Threads from the pull request are open too, but go to an agent one at a time, from the tab.
   const fixable = r ? fixTargets(r).length : 0
-  const notes = all.length - fixable
+  const notes = all.filter((f) => f.severity === 'info').length
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
   const verification = r?.verification
   const gaps = coverageGaps(r?.coverage)
@@ -272,6 +272,11 @@ export default function Panel() {
         {r?.phase === 'idle' && r.state === 'ready' && fixable > 0 && (
           <Button variant="outline" icon="agent" onPress={() => act('review.fix')}>
             Fix {fixable} with agent
+          </Button>
+        )}
+        {(r?.phase === 'starting' || r?.phase === 'fixing') && (
+          <Button variant="outline" icon="close" onPress={() => act('review.cancelFix')}>
+            Cancel fix
           </Button>
         )}
       </Row>
