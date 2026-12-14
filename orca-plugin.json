@@ -55,7 +55,7 @@
       {
         "key": "reviewerAgent",
         "title": "Reviewer agent",
-        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only. Newer Orcas can apply the configured model and effort to terminal agents.",
+        "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter. Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and is refused for pull requests you did not open. Newer Orcas can apply the configured model and effort to terminal agents.",
         "type": "string",
         "default": "claude",
         "maxLength": 40

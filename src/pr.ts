@@ -185,6 +185,23 @@ export async function loadPr(cwd: string, link = false): Promise<Found | null> {
   return found
 }
 
+/**
+ * True only when the forge CLIs positively say this branch has no pull or merge request. Any other
+ * failure (offline, signed out, rate limit, unknown message) is "unknown", so callers fail closed.
+ */
+export async function branchHasNoPr(cwd: string): Promise<boolean> {
+  const said = async (cmd: string, args: string[], re: RegExp): Promise<boolean> => {
+    const r = await exec.run(cmd, args, { cwd, timeoutMs: 30_000 }).catch(() => null)
+    return !!r && r.code !== 0 && re.test(r.stderr)
+  }
+  // gh on a non-GitHub remote says it has no known host; glab then has to say the branch has no merge request.
+  if (await said('gh', ['pr', 'view', '--json', 'number'], /no pull requests? found/i)) return true
+  return (
+    (await said('gh', ['pr', 'view', '--json', 'number'], /point to a known GitHub host/i)) &&
+    (await said('glab', ['mr', 'view', '--output', 'json'], /no (open )?merge requests? (found|available)/i))
+  )
+}
+
 /** What was sent: the ids of the comments that went on their lines, and what failed after some went. */
 export type Sent = { url: string; inline: string[]; error?: string }
 

@@ -103,7 +103,8 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    from `.orca/review-loop/reviewer-reply.json`. This mode is universal but weaker: Orca's generic
    launch API has no read-only parameter, so the agent runs with normal terminal permissions.
    Newer Orcas can carry the configured model and effort into that launch; older Orcas use the
-   agent's default. Use terminal mode only when you accept that trust level.
+   agent's default. Use terminal mode only when you accept that trust level. It is refused for a
+   pull or merge request someone else opened, since that code could steer an unsandboxed agent.
 
    The prompt, diff validation, findings, fixing and re-check loop are the same for every backend.
    The first review and every **Review again** are full reviews: the reviewer is asked to read

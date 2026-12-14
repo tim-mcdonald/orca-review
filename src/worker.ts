@@ -11,7 +11,7 @@ import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, re
 import { askReviewer } from './reviewer'
 import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
-import { loadPr, openAt, postReview } from './pr'
+import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
 
 type Workspace = { id: string; name: string; path: string }
@@ -290,6 +290,15 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
         memory
       )
       const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
+      // An unsandboxed agent must not read code someone else wrote to steer it.
+      if (terminalAgent && !started.pr && !(await branchHasNoPr(ws.path)))
+        throw new Error(
+          `terminal:${terminalAgent} is not read-only, and this branch's pull request could not be looked up. Retry when gh/glab are signed in and online, or choose a read-only reviewer.`
+        )
+      if (terminalAgent && started.pr && !started.pr.mine)
+        throw new Error(
+          `terminal:${terminalAgent} is not read-only, so it is refused for ${prNoun(started.pr)} ${prRef(started.pr)} by ${started.pr.author || 'another author'}. Choose a read-only reviewer.`
+        )
       const reply = terminalAgent
         ? await askOrcaTerminalReviewer(orca, ws, prompt, terminalAgent, {
             model: settings.model,
