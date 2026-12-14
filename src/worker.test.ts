@@ -11,6 +11,8 @@ import * as main from './worker'
 
 /** What `gh` and Orca's CLI answer where a test fakes no pull request: the tests never reach the network or the running Orca. */
 const NONE = { code: 1, stdout: '', stderr: 'none' }
+/** gh saying the branch has no pull request, as opposed to failing to ask. */
+const NO_PR = { code: 1, stdout: '', stderr: 'no pull requests found for branch "feature"' }
 
 function repo(): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-loop-')))
@@ -558,7 +560,7 @@ test('runs any Orca agent through the explicit terminal reviewer backend', async
   const dir = repo()
   const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
   const realRun = exec.run
-  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : NONE)
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
   const timing = { ...terminalTiming }
   terminalTiming.pollMs = 0
   terminalTiming.stableMs = 0
@@ -602,4 +604,127 @@ test('runs any Orca agent through the explicit terminal reviewer backend', async
     Object.assign(terminalTiming, timing)
     exec.run = realRun
   }
+})
+
+test('fails a terminal review as soon as its terminal closes, without waiting for the timeout', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
+  const timing = { ...terminalTiming }
+  Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
+  let polls = 0
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': { terminalId: 't-review' },
+      // Listed while working, then gone: the person closed the terminal.
+      'agents.list': () => ({ agents: ++polls < 3 ? [{ terminalId: 't-review', title: null, agent: 'codex', state: 'working', stateStartedAt: 0 }] : [] }),
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal(read().state, 'error')
+    assert.match(read().error ?? '', /terminal closed/)
+    await worker.deactivate()
+  } finally {
+    Object.assign(terminalTiming, timing)
+    exec.run = realRun
+  }
+})
+
+test('refuses a terminal reviewer on a pull request someone else opened', async () => {
+  const dir = repo()
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString().trim()
+  git('add', '.')
+  git('commit', '-qm', 'change')
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const ok = (value: unknown) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' })
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (args[0] === 'pr')
+      return ok({ number: 7, title: 'Feature', url: 'https://github.com/acme/api/pull/7', state: 'OPEN', isDraft: false, baseRefName: 'main', headRefOid: git('rev-parse', 'HEAD'), reviewDecision: 'REVIEW_REQUIRED', author: { login: 'mallory' }, statusCheckRollup: [] })
+    if (args[1] === 'user') return ok({ login: 'me' })
+    if (args[1] === 'graphql') return ok({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } })
+    return NONE
+  }
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': { terminalId: 't-review' },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal(read().pr?.mine, false)
+    assert.equal(read().state, 'error')
+    assert.match(read().error ?? '', /not read-only.*mallory/)
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+/** A terminal reviewer run on `feature`; `gh` answers `gh`, and the agent list comes from `agents`. */
+async function terminalRun(gh: typeof NONE, agents: (dir: string, poll: number) => unknown[]): Promise<Review> {
+  const dir = repo()
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? gh : NONE)
+  const timing = { ...terminalTiming }
+  Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
+  let polls = 0
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': { terminalId: 't-review' },
+      'agents.list': () => ({ agents: agents(dir, ++polls) }),
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    const review = JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+    await worker.deactivate()
+    return review
+  } finally {
+    Object.assign(terminalTiming, timing)
+    exec.run = realRun
+  }
+}
+
+test('keeps a reply the terminal wrote before it closed', async () => {
+  const review = await terminalRun(NO_PR, (dir, poll) => {
+    if (poll === 2) writeFileSync(join(dir, TERMINAL_REVIEWER_REPLY), JSON.stringify({ summary: 'Adds b.', groups: [], findings: [] }))
+    return poll < 2 ? [{ terminalId: 't-review', title: null, agent: 'codex', state: 'working', stateStartedAt: 0 }] : []
+  })
+  assert.equal(review.state, 'ready')
+})
+
+test('refuses the terminal reviewer when the pull request lookup failed', async () => {
+  const review = await terminalRun(NONE, () => [])
+  assert.equal(review.state, 'error')
+  assert.match(review.error ?? '', /could not be looked up/)
 })

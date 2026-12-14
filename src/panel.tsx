@@ -81,23 +81,42 @@ async function refreshAgents(workspaceId: string | null): Promise<void> {
   }
 }
 
+// The workspace whose agent catalog is loaded: review events alone do not re-read it.
+let agentsFor: string | null | undefined
+
 const refresh = (): Promise<void> =>
   plugin.request('review.state').then(
     (answer) => {
       set(state, answer)
-      void refreshAgents(answer.workspace?.id ?? null)
+      const id = answer.workspace?.id ?? null
+      if (id !== agentsFor) {
+        agentsFor = id
+        void refreshAgents(id)
+      }
     },
     (e: unknown) => set(failure, message(e))
   )
+
+const refreshAll = (): Promise<void> => {
+  agentsFor = undefined
+  return refresh()
+}
+
+/** Model and effort syntax is per agent, so changing an agent drops the choices made for the old one. */
+const DEPENDENT: Record<string, string[]> = {
+  reviewerAgent: ['model', 'reviewerEffort'],
+  agent: ['fixModel', 'fixEffort']
+}
 
 async function choose(key: string, value: string): Promise<void> {
   set(failure, '')
   try {
     await settings.set(key, value)
+    for (const dependent of DEPENDENT[key] ?? []) await settings.set(dependent, '')
   } catch (e) {
     set(failure, message(e))
   }
-  await refresh()
+  await refreshAll()
 }
 
 async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<void> {
@@ -111,10 +130,9 @@ async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<v
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('review.changed', refresh), on('workspace.changed', refresh), settings.onDidChange(refresh))
-  void refresh()
+  ctx.subscriptions.push(plugin.on('review.changed', refresh), on('workspace.changed', refresh), settings.onDidChange(refreshAll))
+  void refreshAll()
 }
-
 
 const DEFAULT_CHOICE = '__default'
 const withCurrent = (
@@ -182,7 +200,7 @@ export default function Panel() {
   const reviewerOptions = withCurrent(
     [
       ...DIRECT_REVIEWERS,
-      ...catalogAgents.map((agent) => ({ value: `terminal:${agent.id}`, label: `${agent.name} (terminal)` }))
+      ...catalogAgents.map((agent) => ({ value: `terminal:${agent.id}`, label: `${agent.name} (terminal, not read-only)` }))
     ],
     reviewer
   )
@@ -260,6 +278,12 @@ export default function Panel() {
       {catalog?.supported && (
         <Collapsible title="Agent preferences" description="Choose the default reviewer and fixing agents, models, and effort.">
           <Select label="Reviewer" value={reviewer} options={reviewerOptions} onChange={(value) => void choose('reviewerAgent', value)} />
+          {terminalReviewer && (
+            <Callout tone="warning" title="Not read-only">
+              A terminal reviewer runs with your normal permissions, and text in the reviewed code can steer it. It is
+              refused for pull requests you did not open.
+            </Callout>
+          )}
           {reviewerModelOptions.length > 1 && (
             <Select
               label="Reviewer model"

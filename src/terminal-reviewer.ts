@@ -61,16 +61,25 @@ export async function askOrcaTerminalReviewer(
   const deadline = Date.now() + terminalTiming.timeoutMs
   let doneSince = 0
   let missingSince = 0
+  let seen = false
 
   for (;;) {
     if (Date.now() > deadline) throw new Error(`${agent} timed out before writing ${TERMINAL_REVIEWER_REPLY}`)
     const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
     const row = agents.find((a) => a.terminalId === terminalId)
+    // The row can lag the launch, but once listed it only goes away when the terminal closes.
+    if (row) seen = true
     const written = await readFile(replyFile, 'utf8').then((text) => text.trim(), () => '')
+    // A closed terminal may still have left its reply behind.
+    if (!row && seen) {
+      if (written) return written
+      throw new Error(`${agent} reviewer terminal closed before writing ${TERMINAL_REVIEWER_REPLY}`)
+    }
 
     if (row?.state === 'done') {
       const now = Date.now()
       if (!doneSince) doneSince = now
+      // shortcut: the finished terminal stays open; closing it needs terminal:send, a wider grant than this plugin asks for.
       if (written && now - doneSince >= terminalTiming.stableMs) return written
       if (!written) {
         if (!missingSince) missingSince = now

@@ -140,6 +140,11 @@ test('shows Orca agent, model, and effort choices when the host catalog is avail
   await view.select({ type: 'Select', label: 'Reviewer effort' }, 'high')
   assert.equal(host.data().settings.model, 'gpt-5.2-codex')
   assert.equal(host.data().settings.reviewerEffort, 'high')
+  // Model syntax is per agent: switching the reviewer drops the old agent's model and effort.
+  await view.select({ type: 'Select', label: 'Reviewer' }, 'claude')
+  assert.equal(host.data().settings.reviewerAgent, 'claude')
+  assert.equal(host.data().settings.model, '')
+  assert.equal(host.data().settings.reviewerEffort, '')
   await view.unmount()
 })
 
