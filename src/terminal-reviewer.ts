@@ -94,6 +94,15 @@ export async function askOrcaTerminalReviewer(
     ...(preferences.model ? { model: preferences.model } : {}),
     ...(preferences.effort ? { effort: preferences.effort } : {})
   })
+  try {
+    return await awaitReply(orca, ws, agent, terminalId, replyFile)
+  } finally {
+    // The reviewer is not read-only: do not leave it running after a reply, failure or timeout.
+    await orca.host.call('terminal.close', { terminalId }).catch(() => undefined)
+  }
+}
+
+async function awaitReply(orca: OrcaWorkerApi, ws: { id: string }, agent: string, terminalId: string, replyFile: string): Promise<string> {
   const deadline = Date.now() + terminalTiming.timeoutMs
   let doneSince = 0
   let missingSince = 0

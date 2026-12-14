@@ -12,6 +12,7 @@ test('the terminal reviewer does not consume a reply while its content is still 
   mkdirSync(join(dir, '.orca', 'review-loop'), { recursive: true })
   writeFileSync(reply, '{"summary":"')
   let polls = 0
+  let closed = ''
   const timing = { ...terminalTiming }
   terminalTiming.pollMs = 2
   terminalTiming.stableMs = 40
@@ -19,7 +20,8 @@ test('the terminal reviewer does not consume a reply while its content is still 
   const orca = {
     host: {
       has: () => false,
-      call: async (method: string) => {
+      call: async (method: string, params: { terminalId?: string }) => {
+        if (method === 'terminal.close') return void (closed = params.terminalId ?? '')
         if (method === 'agent.launch') return { terminalId: 't-review' }
         if (method === 'agents.list') {
           polls++
@@ -33,6 +35,7 @@ test('the terminal reviewer does not consume a reply while its content is still 
   try {
     assert.equal(await askOrcaTerminalReviewer(orca, { id: 'w1', path: dir }, 'secret prompt', 'codex'), '{"summary":"complete"}')
     assert.ok(polls > 10)
+    assert.equal(closed, 't-review')
   } finally {
     Object.assign(terminalTiming, timing)
   }

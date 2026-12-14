@@ -102,7 +102,7 @@ test('refuses a launch answer that does not name its terminal', async () => {
   )
 })
 
-test('closes the stray terminal when a launch does not name it, and resolves the catalog id case-insensitively', async () => {
+test('never closes a guessed terminal when a launch does not name it, and resolves the catalog id case-insensitively', async () => {
   const calls: { method: string; params: Record<string, unknown> }[] = []
   let launched = false
   const orca = {
@@ -124,10 +124,10 @@ test('closes the stray terminal when a launch does not name it, and resolves the
   } as unknown as OrcaWorkerApi
   await assert.rejects(
     launchAgentWithPreferences(orca, { workspaceId: 'w1', agent: 'My-Agent.V2', prompt: 'x' }),
-    /stray terminal was closed/
+    /may still be running/
   )
   assert.equal(calls.find((c) => c.method === 'agent.launch')?.params.agent, 'my-agent.v2')
-  assert.deepEqual(calls.find((c) => c.method === 'terminal.close')?.params, { terminalId: 'stray' })
+  assert.ok(!calls.some((c) => c.method === 'terminal.close'))
 })
 
 test('says the agent may still be running when the stray terminal cannot be found', async () => {
@@ -149,22 +149,4 @@ test('resolveAgentId matches the catalog case-insensitively and passes unknown i
   assert.equal(await resolveAgentId(orca, 'w1', 'cursor-agent'), 'Cursor-Agent')
   assert.equal(await resolveAgentId(orca, 'w1', 'other'), 'other')
   assert.equal(await resolveAgentId(fakeHost(false).orca, 'w1', 'Codex'), 'Codex')
-})
-
-test('closes the one new terminal when Orca does not name the launched terminal', async () => {
-  const calls: string[] = []
-  let listed = 0
-  const orca = {
-    host: {
-      has: () => false,
-      call: async (method: string, params: Record<string, unknown>) => {
-        calls.push(method)
-        if (method === 'agents.list') return { agents: listed++ === 0 ? [] : [{ terminalId: 'new1', agent: 'codex' }] }
-        if (method === 'terminal.close') assert.equal(params.terminalId, 'new1')
-        return {}
-      }
-    }
-  } as unknown as OrcaWorkerApi
-  await assert.rejects(launchAgentWithPreferences(orca, { workspaceId: 'w1', agent: 'codex' }), /stray terminal was closed/)
-  assert.ok(calls.includes('terminal.close'))
 })

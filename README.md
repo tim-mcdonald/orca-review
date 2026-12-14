@@ -230,7 +230,7 @@ token files) are excluded from the diff and absent from the mirrors Devin reads,
 cover files outside the workspace.
 
 **Capability note.** `terminal:send` stays in the manifest: Orca's `terminal.close`, which Cancel fix
-and the stray-terminal cleanup use, needs it.
+and closing a finished or timed-out terminal reviewer use, needs it.
 
 ## Limits
 

@@ -190,18 +190,6 @@ export async function launchAgentWithPreferences(
     const models = await readAgentModels(orca, params.workspaceId, agent).catch(() => null)
     model = (models?.models.find((row) => row.isDefault) ?? models?.models[0])?.id
   }
-  const listTerminals = async (): Promise<{ terminalId: string; agent: string }[] | null> => {
-    try {
-      const answer = record(await host(orca).call('agents.list', { workspaceId: params.workspaceId }))
-      return (Array.isArray(answer?.agents) ? answer.agents : []).flatMap((row) => {
-        const id = text(record(row)?.terminalId)
-        return id ? [{ terminalId: id, agent: text(record(row)?.agent) }] : []
-      })
-    } catch {
-      return null
-    }
-  }
-  const before = await listTerminals()
   const result = await host(orca).call('agent.launch', {
     workspaceId: params.workspaceId,
     agent,
@@ -210,12 +198,6 @@ export async function launchAgentWithPreferences(
   })
   const terminalId = text(record(result)?.terminalId)
   if (terminalId) return { terminalId }
-  // The agent started but Orca did not say where: close the one new terminal for it if it can be found.
-  const known = new Set((before ?? []).map((row) => row.terminalId))
-  const fresh = ((await listTerminals()) ?? []).filter((row) => !known.has(row.terminalId) && row.agent.toLowerCase() === agent.toLowerCase())
-  if (before && fresh.length === 1) {
-    const closed = await host(orca).call('terminal.close', { terminalId: fresh[0].terminalId }).then(() => true, () => false)
-    if (closed) throw new Error('Orca did not name the agent terminal it launched; the stray terminal was closed')
-  }
+  // Not guessing which terminal it was: a new terminal of the same agent may be the user's own.
   throw new Error('Orca did not name the agent terminal it launched; the agent may still be running, so check the workspace terminals')
 }
