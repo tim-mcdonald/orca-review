@@ -81,7 +81,7 @@
         "description": "The agent Orca launches in the workspace to fix findings and answer questions, by its Orca id (claude, pi, opencode, antigravity, devin, codex, cursor, gemini, ...). It runs as a normal agent terminal with your usual permissions.",
         "type": "string",
         "default": "claude",
-        "maxLength": 40
+        "maxLength": 80
       },
       {
         "key": "reviewerAgent",
@@ -89,7 +89,7 @@
         "description": "The reviewer backend. Use claude, pi, opencode, agy/antigravity or devin for a headless read-only CLI adapter; Devin is not workspace-read-confined (see README). Use terminal:<any Orca agent> to run that agent through Orca; terminal mode is not enforced read-only and is refused for pull requests you did not open. Newer Orcas can apply the configured model and effort to terminal agents.",
         "type": "string",
         "default": "claude",
-        "maxLength": 40
+        "maxLength": 80
       },
       {
         "key": "model",

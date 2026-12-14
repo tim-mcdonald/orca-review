@@ -1,8 +1,39 @@
 // Filename-only credential heuristics shared by diff collection and reviewer mirrors. These paths
 // are never review input: even when present in a change, their contents must not reach a reviewer.
-export const SECRET_PARTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.docker'])
+export const SECRET_PARTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.git'])
+
+// Name globs ('*' = any characters) for per-agent deny lists; keep in step with SECRET_NAME below.
+export const SECRET_GLOBS = [
+  '.env',
+  '.env.*',
+  '.envrc',
+  '.netrc',
+  '.git-credentials',
+  '.npmrc',
+  '.pypirc',
+  '.pgpass',
+  '.dockercfg',
+  'kubeconfig',
+  'id_rsa*',
+  'id_dsa*',
+  'id_ecdsa*',
+  'id_ed25519*',
+  '*.pem',
+  '*.key',
+  '*.p12',
+  '*.pfx',
+  '*.tfvars',
+  '*.tfvars.json',
+  'terraform.tfstate*',
+  'credentials',
+  'credentials.*',
+  'service-account*.json'
+]
+
+// Templates (.env.example) hold placeholders, so they stay reviewable. Public certificates
+// (*.crt, *.cer) are not matched; *.pem and *.key stay excluded because they are often private keys.
 export const SECRET_NAME =
-  /^(?:\.env(?:\..*)?|\.envrc|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.pgpass|id_rsa(?:\..*)?|id_dsa(?:\..*)?|id_ecdsa(?:\..*)?|id_ed25519(?:\..*)?|[^/\\]+\.(?:pem|key|p12|pfx))$/i
+  /^(?!.*\.(?:example|sample|template)$)(?:\.env(?:\..*)?|\.envrc|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.pgpass|\.dockercfg|kubeconfig|id_rsa(?:\..*)?|id_dsa(?:\..*)?|id_ecdsa(?:\..*)?|id_ed25519(?:\..*)?|[^/\\]+\.(?:pem|key|p12|pfx|tfvars|tfvars\.json)|terraform\.tfstate.*|credentials(?:\..*)?|service-account[^/\\]*\.json)$/i
 
 export const CREDENTIAL_REASON = 'credential-shaped file'
 

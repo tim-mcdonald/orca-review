@@ -1,11 +1,13 @@
 // The whole loop against a real git repository in a temp folder; only the reviewer agent is faked.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca/host'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { hmacSha256 } from '../editor/hmac'
 import { exec } from './git'
+import { canonicalJson } from './integrity'
 import { REVIEW_FILE, type Review } from './protocol'
 import { TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY, terminalTiming } from './terminal-reviewer'
 import * as main from './worker'
@@ -927,7 +929,7 @@ test('a tampered review file is not trusted', async () => {
     const forged = JSON.parse(readFileSync(file, 'utf8')) as Review
     forged.summary = 'forged summary'
     writeFileSync(file, `${JSON.stringify(forged)}\n`)
-    assert.equal((await worker.request('review.state')).review, null)
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /integrity check/)
     await worker.deactivate()
   } finally {
     exec.run = realRun
@@ -1057,6 +1059,7 @@ test('fails a terminal review as soon as its terminal closes, without waiting fo
   const timing = { ...terminalTiming }
   Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
   let polls = 0
+  let launched = false
   const host = mockHost({
     settings: { reviewerAgent: 'terminal:codex' },
     results: {
@@ -1133,13 +1136,15 @@ async function terminalRun(gh: typeof NONE, agents: (dir: string, poll: number) 
   const timing = { ...terminalTiming }
   Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
   let polls = 0
+  let launched = false
   const host = mockHost({
     settings: { reviewerAgent: 'terminal:codex' },
     results: {
       'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
       'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
-      'agent.launch': { terminalId: 't-review' },
-      'agents.list': () => ({ agents: agents(dir, ++polls) }),
+      'agent.launch': () => ((launched = true), { terminalId: 't-review' }),
+      // The launch lists terminals once before starting; only polls after it count.
+      'agents.list': () => ({ agents: launched ? agents(dir, ++polls) : [] }),
       'editor.open': { opened: true },
       'statusBar.update': { ok: true },
       'notifications.show': { delivered: true }
@@ -1170,4 +1175,189 @@ test('refuses the terminal reviewer when the pull request lookup failed', async 
   const review = await terminalRun(NONE, () => [])
   assert.equal(review.state, 'error')
   assert.match(review.error ?? '', /could not be looked up/)
+})
+
+const KEY = 'review-file-key:w1'
+const wsList = (dir: string) => ({ workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false })
+const REPLY = { summary: 's', groups: [], findings: [{ severity: 'bug', title: 't', detail: 'd', file: 'b.ts', line: 1 }] }
+
+/** Runs `body` with the reviewer faked and a host whose extra results the test supplies. */
+async function withReview(
+  extra: Record<string, unknown>,
+  body: (ctx: { dir: string; host: ReturnType<typeof mockHost>; worker: Awaited<ReturnType<typeof mountWorker>>; read: () => Review; resign: (change: (r: Record<string, unknown>) => void) => void }) => Promise<void>,
+  options: { run?: boolean; storage?: Record<string, JsonValue> } = {}
+): Promise<void> {
+  const dir = repo()
+  const realRun = exec.run
+  exec.run = async (cmd, args, o) =>
+    cmd === 'git' ? realRun(cmd, args, o) : cmd !== 'claude' ? NONE : { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(REPLY) }), stderr: '' }
+  const host = mockHost({
+    ...(options.storage ? { storage: options.storage } : {}),
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': wsList(dir),
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true },
+      ...extra
+    }
+  } as Parameters<typeof mockHost>[0])
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  let snapshot = ''
+  const resign = (change: (r: Record<string, unknown>) => void): void => {
+    // Every change starts from the review as saved first, so one test's edits do not pile up.
+    snapshot ||= readFileSync(join(dir, REVIEW_FILE), 'utf8')
+    const { integrity: _drop, ...r } = JSON.parse(snapshot) as Record<string, unknown>
+    change(r)
+    const secret = (host.data().storage as Record<string, string>)[KEY]
+    writeFileSync(join(dir, REVIEW_FILE), JSON.stringify({ ...r, integrity: main.signatureOf(r as unknown as Review, secret) }))
+  }
+  try {
+    const worker = await mountWorker(main, { host })
+    if (options.run !== false) {
+      await worker.request('review.run', {})
+      await main.settled()
+    }
+    try {
+      await body({ dir, host, worker, read, resign })
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    exec.run = realRun
+  }
+}
+
+test('the editor tab verifies what the worker signs', async () => {
+  const secret = 'ab'.repeat(32)
+  const review = { schema: 1, summary: 's', nested: { integrity: 'data' } } as unknown as Review
+  assert.equal(await hmacSha256(secret, canonicalJson(review)), main.signatureOf(review, secret))
+})
+
+test('a storage error while reading the key never replaces the key', async () => {
+  const sets: unknown[] = []
+  await withReview(
+    { 'storage.get': () => { throw new Error('storage down') }, 'storage.set': (i: unknown) => { sets.push(i); return { ok: true } } },
+    async ({ worker }) => {
+      await assert.rejects(worker.request('review.run', {}), /storage down/)
+      assert.deepEqual(sets, [])
+    },
+    { run: false }
+  )
+})
+
+test('a missing key, a bad format and a missing file are told apart', async () => {
+  await withReview({}, async ({ worker, resign, dir }) => {
+    resign((r) => { r.round = 0 })
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
+    resign((r) => { r.state = 'bogus' })
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
+    resign((r) => { r.workspaceId = 'other' })
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
+    resign((r) => { r.findings = [{ id: 'F1', severity: 'huge', title: 't', detail: 'd', file: 'f', status: 'open' }] })
+    assert.match((await worker.request('review.state')).review?.reviewRejected ?? '', /does not match/)
+    resign((r) => { r.findings = [] })
+    assert.equal((await worker.request('review.state')).review?.round, 1)
+    // A rejected file is not silently replaced by a new review.
+    resign((r) => { r.round = 0 })
+    await assert.rejects(worker.request('review.run', {}), /does not match/)
+    assert.equal(JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')).round, 0)
+    // Same file, a host that has lost the key.
+    resign((r) => { r.round = 1 })
+    const lost = mockHost({ results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'statusBar.update': { ok: true } } })
+    const other = await mountWorker(main, { host: lost })
+    assert.match((await other.request('review.state')).review?.reviewRejected ?? '', /key that signs/)
+    await other.deactivate()
+    unlinkSync(join(dir, REVIEW_FILE))
+    assert.equal((await worker.request('review.state')).review, null)
+  })
+})
+
+test('a review cannot be written through a link made in place of its directory', async () => {
+  const dir = repo()
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'review-outside-')))
+  try {
+    symlinkSync(outside, join(dir, '.orca'), 'junction')
+  } catch {
+    return // creating links needs a privilege some Windows accounts lack
+  }
+  const realRun = exec.run
+  exec.run = async (cmd, args, o) => (cmd === 'git' ? realRun(cmd, args, o) : NONE)
+  const host = mockHost({ results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'editor.open': { opened: true }, 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } } })
+  try {
+    const worker = await mountWorker(main, { host })
+    await assert.rejects(worker.request('review.run', {}), /is a link/)
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a fix that cannot be tracked closes the terminal it launched and fails', async () => {
+  const closed: string[] = []
+  let dir = ''
+  await withReview(
+    {
+      'agent.launch': () => { unlinkSync(join(dir, REVIEW_FILE)); return { terminalId: 't1' } },
+      'agents.list': { agents: [] },
+      'terminal.close': (i: { terminalId: string }) => { closed.push(i.terminalId); return { closed: true } }
+    },
+    async (ctx) => {
+      dir = ctx.dir
+      await assert.rejects(ctx.worker.request('review.fix', {}), /disappeared/)
+      assert.deepEqual(closed, ['t1'])
+    }
+  )
+})
+
+test('cancelling keeps the fix when the terminal will not close', async () => {
+  await withReview(
+    {
+      'agent.launch': { terminalId: 't1' },
+      'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'working', stateStartedAt: 0 }] },
+      'terminal.close': () => { throw new Error('nope') }
+    },
+    async ({ worker, read }) => {
+      await worker.request('review.fix', {})
+      await assert.rejects(worker.request('review.cancelFix', { workspaceId: 'w1' }), /could not be closed/)
+      assert.equal(read().fix?.terminalId, 't1')
+      assert.equal(read().findings[0]?.status, 'fixing')
+    }
+  )
+})
+
+test('after a restart a missing terminal is polled again before a non-working fix is settled', async () => {
+  const settleMs = main.timing.settleMs
+  main.timing.settleMs = 40
+  try {
+    for (const returns of [true, false]) {
+      let polls = 0
+      const agents = () => {
+        polls += 1
+        return { agents: returns && polls > 1 ? [{ terminalId: 't1', title: null, agent: 'claude', state: 'working', stateStartedAt: 0 }] : [] }
+      }
+      let storage: Record<string, JsonValue> = {}
+      let dir = ''
+      await withReview({ 'agent.launch': { terminalId: 't1' }, 'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'working', stateStartedAt: 0 }] } }, async (ctx) => {
+        await ctx.worker.request('review.fix', {})
+        ctx.resign((r) => { r.fix = { terminalId: 't1', ids: ['F1'], round: 1, working: false, startedAt: 1 } })
+        storage = ctx.host.data().storage as Record<string, JsonValue>
+        dir = ctx.dir
+      })
+      const host = mockHost({
+        storage,
+        results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'agents.list': agents, 'editor.open': { opened: true }, 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } }
+      } as Parameters<typeof mockHost>[0])
+      const worker = await mountWorker(main, { host })
+      await new Promise((r) => setTimeout(r, 200))
+      await main.settled()
+      const review = JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+      // Present on the second poll: still the agent's, now latched as working. Absent twice: settled and re-checked.
+      if (returns) assert.deepEqual([review.fix?.working, review.state], [true, 'ready'])
+      else assert.equal(review.fix, undefined)
+      await worker.deactivate()
+    }
+  } finally {
+    main.timing.settleMs = settleMs
+  }
 })

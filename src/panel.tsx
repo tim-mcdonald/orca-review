@@ -22,7 +22,7 @@ import {
   type PanelContext
 } from 'orca'
 import { coverageGaps, fixTargets, phaseText, prText } from './guide'
-import type { AgentOptions, Finding, PanelState } from './protocol'
+import { UNCONFINED_REVIEWERS, type AgentOptions, type Finding, type PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
 const failure = atom('')
@@ -37,11 +37,14 @@ const DIRECT_REVIEWERS: readonly { value: string; label: string }[] = [
   { value: 'pi', label: 'Pi (read-only)' },
   { value: 'opencode', label: 'OpenCode (read-only)' },
   { value: 'agy', label: 'Antigravity (read-only)' },
-  { value: 'devin', label: 'Devin (read-only)' }
+  { value: 'devin', label: 'Devin (reads outside workspace)' }
 ]
 
+
+const isTerminalReviewer = (reviewer: string): boolean => reviewer.toLowerCase().startsWith('terminal:')
+
 const backendAgent = (reviewer: string): string =>
-  reviewer.startsWith('terminal:') ? reviewer.slice('terminal:'.length) : reviewer === 'agy' ? 'antigravity' : reviewer
+  isTerminalReviewer(reviewer) ? reviewer.slice('terminal:'.length) : reviewer === 'agy' ? 'antigravity' : reviewer
 
 const backendAgents = (reviewer: string): string[] => {
   const backend = backendAgent(reviewer)
@@ -191,8 +194,9 @@ export default function Panel() {
   const busy = r && phaseText(r.phase, r.findings)
   const reviewer = prefs.reviewerAgent || 'claude'
   const fixingAgent = prefs.agent || 'claude'
-  const terminalReviewer = reviewer.startsWith('terminal:')
+  const terminalReviewer = isTerminalReviewer(reviewer)
   const reviewerBackend = backendAgent(reviewer)
+  const unconfined = UNCONFINED_REVIEWERS.includes(reviewerBackend.trim().toLowerCase())
   const catalogAgents = catalog?.supported ? catalog.agents : []
   const reviewerModelAgent = backendAgents(reviewer).find((agent) => catalog?.models[agent]) ?? reviewerBackend
   const reviewerModels = catalog?.models[reviewerModelAgent]?.models ?? []
@@ -247,7 +251,18 @@ export default function Panel() {
         )}
       </Row>
       {error && <Callout tone="danger">{error}</Callout>}
-      {r?.state === 'error' && (
+      {unconfined && (
+        <Callout tone="warning" title="Reviewer can read outside the workspace">
+          {reviewerBackend} is not confined to the workspace, so a prompt-injected review can read other files on this
+          computer. Choose another reviewer for code you do not trust.
+        </Callout>
+      )}
+      {r?.reviewRejected && (
+        <Callout tone="danger" title="Review file rejected">
+          {r.reviewRejected}
+        </Callout>
+      )}
+      {r?.state === 'error' && !r.reviewRejected && (
         <Callout tone="danger" title="Review failed">
           {r.error ?? 'The reviewer did not answer.'}
         </Callout>

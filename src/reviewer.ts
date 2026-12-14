@@ -1,11 +1,12 @@
 // Headless reviewer backends. The review contract is agent-independent; each adapter owns only
 // invocation, read-only restriction and output decoding for one CLI.
-import { constants } from 'node:fs'
-import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { constants, createWriteStream } from 'node:fs'
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { exec, firstLine, type RunResult } from './git'
-import { SECRET_NAME, SECRET_PARTS, credentialPath } from './sensitive'
+import { SECRET_GLOBS, SECRET_NAME, SECRET_PARTS, credentialPath } from './sensitive'
 
 export const REVIEWER_AGENTS = ['claude', 'pi', 'opencode', 'agy', 'devin'] as const
 export type ReviewerAgent = (typeof REVIEWER_AGENTS)[number]
@@ -32,24 +33,60 @@ const WORKSPACE_CUSTOMIZATIONS = new Set([
   'gemini.md'
 ])
 
+// Generated or vendored trees: large, not review input, and the usual cause of oversized mirrors.
+const SHADOW_SKIP = new Set(['node_modules', 'dist', 'build', '.next', 'target', 'vendor', '__pycache__', '.venv', '.cache', '.terraform', 'coverage'])
+const SHADOW_MAX_FILES = 20_000
+const SHADOW_MAX_BYTES = 200 * 1024 * 1024
+const TEMP_PREFIX = 'review-loop-agent-'
+const STALE_MS = 6 * 60 * 60_000
+
+/** Removes temp directories left by a worker that died before its cleanup ran. */
+async function sweepStale(): Promise<void> {
+  const root = tmpdir()
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith(TEMP_PREFIX)) continue
+    const dir = join(root, name)
+    const info = await stat(dir).catch(() => undefined)
+    if (info && Date.now() - info.mtimeMs > STALE_MS) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 /**
  * A same-content directory outside the repository, so agents cannot discover project hooks or config.
  * It is a filtered mirror rather than a tree of symlinks: a link in the repository must not become
  * a read path outside the workspace, and credential files are absent rather than merely denied.
+ * Generated trees are skipped and total size is capped so a large repository fails fast and clearly.
  */
 async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
   const shadow = join(parent, 'workspace')
   await mkdir(shadow)
+  let files = 0
+  let bytes = 0
   const mirror = async (source: string, target: string, parts: readonly string[]): Promise<void> => {
-    if (credentialPath(parts.join('/')) || WORKSPACE_CUSTOMIZATIONS.has((parts.at(-1) ?? '').toLowerCase())) return
-    const stat = await lstat(source).catch(() => undefined)
-    if (stat?.isDirectory()) {
+    const name = (parts.at(-1) ?? '').toLowerCase()
+    // Agent config is discovered at the repository root only.
+    if (credentialPath(parts.join('/')) || SHADOW_SKIP.has(name) || (parts.length === 1 && WORKSPACE_CUSTOMIZATIONS.has(name))) return
+    const info = await lstat(source).catch(() => undefined)
+    if (info?.isDirectory()) {
       await mkdir(target, { recursive: true })
-      for (const name of await readdir(source)) await mirror(join(source, name), join(target, name), [...parts, name])
-    } else if (stat?.isFile()) {
-      // Copy-on-write where the filesystem supports it, with a full copy as fallback. A hard link
-      // would still be the same inode as the reviewed file, so a reviewer write could change both.
-      await copyFile(source, target, constants.COPYFILE_FICLONE).catch(() => copyFile(source, target))
+      for (const entry of await readdir(source)) await mirror(join(source, entry), join(target, entry), [...parts, entry])
+    } else if (info?.isFile()) {
+      // O_NOFOLLOW (absent on Windows, hence the re-lstat below) stops a file swapped for a link after lstat.
+      const handle = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => undefined)
+      if (!handle) return
+      try {
+        const opened = await handle.stat()
+        if (!opened.isFile()) return
+        if (++files > SHADOW_MAX_FILES || (bytes += opened.size) > SHADOW_MAX_BYTES)
+          throw new Error(
+            `Workspace is too large to mirror for this reviewer (limit ${SHADOW_MAX_FILES} files / ${SHADOW_MAX_BYTES / 1024 / 1024} MB); use claude or a terminal reviewer`
+          )
+        await pipeline(handle.createReadStream({ autoClose: false }), createWriteStream(target))
+      } finally {
+        await handle.close().catch(() => undefined)
+      }
+      const after = await lstat(source).catch(() => undefined)
+      if (!after?.isFile()) await rm(target, { force: true })
     }
     // Every symlink, socket, fifo and device is left out.
   }
@@ -60,7 +97,8 @@ async function shadowWorkspace(cwd: string, parent: string): Promise<string> {
 }
 
 async function temporary<T>(files: Record<string, string>, run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(join(tmpdir(), 'review-loop-agent-'))
+  await sweepStale()
+  const dir = await mkdtemp(join(tmpdir(), TEMP_PREFIX))
   try {
     await Promise.all(Object.entries(files).map(([name, text]) => writeFile(join(dir, name), text, 'utf8')))
     return await run(dir)
@@ -139,28 +177,11 @@ function agyReply(r: RunResult): string {
 }
 
 const READ_ONLY_TOOLS = 'Read,Glob'
+// Claude path rules are case-sensitive, so every letter becomes a [xX] class (gitignore syntax).
+const caseless = (text: string): string => text.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 const CLAUDE_SECRET_DENIES = [
-  'Read(.env)',
-  'Read(.env.*)',
-  'Read(.envrc)',
-  'Read(.netrc)',
-  'Read(.git-credentials)',
-  'Read(.npmrc)',
-  'Read(.pypirc)',
-  'Read(.pgpass)',
-  'Read(id_rsa*)',
-  'Read(id_dsa*)',
-  'Read(id_ecdsa*)',
-  'Read(id_ed25519*)',
-  'Read(*.pem)',
-  'Read(*.key)',
-  'Read(*.p12)',
-  'Read(*.pfx)',
-  'Read(.ssh/**)',
-  'Read(.aws/**)',
-  'Read(.gnupg/**)',
-  'Read(.kube/**)',
-  'Read(.docker/**)'
+  ...SECRET_GLOBS.map((glob) => `Read(${caseless(glob)})`),
+  ...[...SECRET_PARTS].map((part) => `Read(**/${caseless(part)}/**)`)
 ]
 const CLAUDE_REVIEWER_SETTINGS = {
   disableAllHooks: true,
@@ -205,11 +226,11 @@ function piBoundaryExtension(): string {
   return String.raw`import path from 'node:path'
 import { realpath } from 'node:fs/promises'
 
-const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
+// grep is not offered: its output cannot be confined away from credential files.
+const READ_TOOLS = new Set(['read', 'find', 'ls'])
 const SECRET_PARTS = new Set(${JSON.stringify([...SECRET_PARTS])})
 const SECRET_NAME = /${SECRET_NAME.source}/i
 const PRIVATE_KEY = /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/
-const GREP_OUTPUT_PATH = /^(.+?)[:\-]\d+[:\-] /
 
 const inside = (root, target) => {
   const relative = path.relative(root, target)
@@ -232,17 +253,14 @@ const secretPath = (file) => {
   return SECRET_NAME.test(base) || parts.some((part) => SECRET_PARTS.has(part.toLowerCase()))
 }
 const textOf = (content) => (Array.isArray(content) ? content.map((part) => (part?.type === 'text' ? part.text : '')).join('\n') : '')
-const grepSecret = (text) =>
-  text.split('\n').some((line) => {
-    const file = GREP_OUTPUT_PATH.exec(line)?.[1]
-    return typeof file === 'string' && secretPath(file)
-  })
 
 export default function reviewLoopBoundary(pi) {
   pi.on('tool_call', async (event, ctx) => {
-    if (!READ_TOOLS.has(event.toolName)) return { block: true, reason: 'Review Loop allows only read, grep, find and ls' }
+    if (!READ_TOOLS.has(event.toolName)) return { block: true, reason: 'Review Loop allows only read, find and ls' }
     const root = await canonical(ctx.cwd)
     const requested = typeof event.input?.path === 'string' && event.input.path ? event.input.path : ctx.cwd
+    // Pi expands '~' and strips a leading '@' itself, so path.resolve would judge a different file.
+    if (/^[~@]/.test(requested) || requested.includes('\0')) return { block: true, reason: 'Review Loop confines reads to the reviewed workspace' }
     const target = await canonical(path.resolve(ctx.cwd, requested))
     if (!inside(root, target)) return { block: true, reason: 'Review Loop confines reads to the reviewed workspace' }
     if (secretPath(target)) return { block: true, reason: 'Review Loop does not let the reviewer read credential files' }
@@ -250,9 +268,8 @@ export default function reviewLoopBoundary(pi) {
   })
 
   pi.on('tool_result', (event) => {
-    if (event.toolName !== 'grep' && event.toolName !== 'read') return undefined
-    const text = textOf(event.content)
-    if (!PRIVATE_KEY.test(text) && !(event.toolName === 'grep' && grepSecret(text))) return undefined
+    if (event.toolName !== 'read') return undefined
+    if (!PRIVATE_KEY.test(textOf(event.content))) return undefined
     return {
       content: [{ type: 'text', text: 'Review Loop blocked tool output that contained credential material.' }],
       isError: true
@@ -269,7 +286,7 @@ async function askPi(cwd: string, prompt: string, model: string): Promise<string
       [
         '--print',
         '--tools',
-        'read,grep,find,ls',
+        'read,find,ls',
         '--no-session',
         '--no-mcp',
         // Discovery stays off; the explicit plugin-owned boundary extension still loads.
@@ -291,27 +308,8 @@ async function askPi(cwd: string, prompt: string, model: string): Promise<string
 // confined away from credential files. These read rules cover the credential shapes the reviewer
 // is most often prompt-injected to collect; `*` matches zero or more characters, across directories.
 const OPENCODE_SECRET_RESOURCES = [
-  '*.env',
-  '*.env.*',
-  '*.envrc',
-  '*id_rsa*',
-  '*id_dsa*',
-  '*id_ecdsa*',
-  '*id_ed25519*',
-  '*.pem',
-  '*.key',
-  '*.p12',
-  '*.pfx',
-  '*.netrc',
-  '*.git-credentials',
-  '*.npmrc',
-  '*.pypirc',
-  '*.pgpass',
-  '*.aws/*',
-  '*.ssh/*',
-  '*.gnupg/*',
-  '*.kube/*',
-  '*.docker/*'
+  ...SECRET_GLOBS.map((glob) => (glob.startsWith('*') ? glob : `*${glob}`)),
+  ...[...SECRET_PARTS].map((part) => `*${part}/*`)
 ]
 
 export const OPENCODE_REVIEWER_CONFIG = {
@@ -410,6 +408,13 @@ async function askAgy(cwd: string, prompt: string, model: string): Promise<strin
   })
 }
 
+// Devin's read permission is a blocklist over a real home directory (see UNCONFINED_REVIEWERS in protocol.ts).
+const DEVIN_HOME_DENIES = [
+  '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.azure', '.terraform.d', '.pi', '.claude', '.local/share/opencode',
+  '.config/op', '.config/gh', '.config/glab', '.config/gcloud', '.config/opencode',
+  'Library/Keychains', 'AppData/Roaming', 'AppData/Local/Google'
+]
+
 const DEVIN_REVIEWER_CONFIG = {
   permission_mode: 'normal',
   subagents_enabled: false,
@@ -437,28 +442,11 @@ const DEVIN_REVIEWER_CONFIG = {
       'read_subagent',
       'mcp__*',
       'web_search',
-      'Read(**/.env*)',
-      'Read(**/id_rsa*)',
-      'Read(**/id_dsa*)',
-      'Read(**/id_ecdsa*)',
-      'Read(**/id_ed25519*)',
-      'Read(**/*.pem)',
-      'Read(**/*.key)',
-      'Read(**/*.p12)',
-      'Read(**/*.pfx)',
-      'Read(~/.ssh/**)',
-      'Read(~/.aws/**)',
-      'Read(~/.gnupg/**)',
-      'Read(~/.kube/**)',
-      'Read(~/.docker/**)',
-      'Read(~/.config/gh/**)',
-      'Read(~/.config/glab/**)',
+      ...SECRET_GLOBS.map((glob) => `Read(**/${glob})`),
+      ...[...SECRET_PARTS].map((part) => `Read(**/${part}/**)`),
+      ...DEVIN_HOME_DENIES.map((dir) => `Read(~/${dir}/**)`),
       'Read(~/.config/devin/**)',
-      'Read(~/.pi/agent/**)',
-      'Read(~/.claude/**)',
       'Read(~/.claude.json)',
-      'Read(~/.config/opencode/**)',
-      'Read(~/.config/gcloud/**)',
       'Read(~/.config/antigravity/**)',
       'Read(~/.codex/**)',
       'Read(~/.gemini/**)',

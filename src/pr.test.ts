@@ -250,3 +250,68 @@ test('a transport rejection while posting a GitLab review preserves partial-send
     exec.run = realRun
   }
 })
+
+test('GitHub review threads left after the page cap are unknown, not complete', async () => {
+  const realRun = exec.run
+  let pages = 0
+  exec.run = async (cmd, args) => {
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (cmd !== 'gh') return NONE
+    if (args[0] === 'pr') return ok(ghView())
+    if (args[1] === 'user') return ok({ login: 'octocat' })
+    if (args[1] === 'graphql') return pages++, ok(ghPage([pages], true, `cursor-${pages}`))
+    return NONE
+  }
+  try {
+    const found = await loadPr(dir())
+    assert.equal(found?.threads, null)
+    assert.ok(pages >= 50)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a GitLab page with no end cursor makes the threads unknown instead of sending after=undefined', async () => {
+  const realRun = exec.run
+  const sent: string[][] = []
+  exec.run = async (cmd, args) => {
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (cmd !== 'glab') return NONE
+    if (args[0] === 'mr') return ok(glView)
+    if (args[0] === 'api') {
+      sent.push(args)
+      const page = glPage(1, true)
+      delete (page.data.project.mergeRequest.discussions.pageInfo as { endCursor?: string }).endCursor
+      return ok(page)
+    }
+    return NONE
+  }
+  try {
+    const found = await loadPr(dir())
+    assert.equal(found?.threads, null)
+    assert.equal(sent.length, 1)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('GitLab authorship is compared case-insensitively', async () => {
+  const realRun = exec.run
+  exec.run = async (cmd, args) => {
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (cmd !== 'glab') return NONE
+    if (args[0] === 'mr') return ok(glView)
+    if (args[0] === 'api') {
+      const page = glPage(1, false)
+      page.data.currentUser.username = 'ALICE'
+      return ok(page)
+    }
+    return NONE
+  }
+  try {
+    const found = await loadPr(dir())
+    assert.deepEqual(found?.threads, [])
+  } finally {
+    exec.run = realRun
+  }
+})

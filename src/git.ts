@@ -107,17 +107,23 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 const resolves = async (cwd: string, ref: string): Promise<boolean> =>
   (await exec.run('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd })).code === 0
 
+/** A leading dash would be read by git as an option; a forge or a config file can name any string. */
+export const assertRef = (ref: string): string => {
+  if (ref.startsWith('-') || /[\0\r\n]/.test(ref)) throw new Error(`"${ref}" is not a usable branch name`)
+  return ref
+}
+const safeRef = (ref: string | undefined): boolean => !!ref && !ref.startsWith('-') && !/[\0\r\n]/.test(ref)
+
 /** `prefer`: the branch the pull request merges into, used when the person set none and it is here. */
 async function baseRef(cwd: string, setting: string, prefer?: string): Promise<string> {
   if (setting) {
-    // A leading dash would be read by git as an option.
-    if (setting.startsWith('-') || !(await resolves(cwd, setting)))
+    if (!safeRef(setting) || !(await resolves(cwd, setting)))
       throw new Error(`Base branch "${setting}" was not found in this repository`)
     return setting
   }
   const head = await exec.run('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   for (const ref of [prefer, head.stdout.trim(), 'origin/main', 'origin/master', 'main', 'master'])
-    if (ref && (await resolves(cwd, ref))) return ref
+    if (safeRef(ref) && (await resolves(cwd, assertRef(ref as string)))) return ref as string
   throw new Error('No base branch found: set one in Settings, Plugins, Review Loop')
 }
 
@@ -145,7 +151,7 @@ export type Collected = {
 
 const number = (text: string): number => (/^\d+$/.test(text) ? Number(text) : 0)
 
-function parseNameStatus(raw: string): TrackedChange[] {
+export function parseNameStatus(raw: string): TrackedChange[] {
   const parts = raw.split('\0')
   if (parts.at(-1) === '') parts.pop()
   const out: TrackedChange[] = []
@@ -166,7 +172,7 @@ function parseNameStatus(raw: string): TrackedChange[] {
 }
 
 /** Numstat is NUL-safe too; a rename has an empty path field, then its old and new paths. */
-function parseNumstat(raw: string): Map<string, { adds: number; dels: number }> {
+export function parseNumstat(raw: string): Map<string, { adds: number; dels: number }> {
   const parts = raw.split('\0')
   if (parts.at(-1) === '') parts.pop()
   const out = new Map<string, { adds: number; dels: number }>()
@@ -193,7 +199,12 @@ function trackedChanges(statusRaw: string, statRaw: string): TrackedChange[] {
 }
 
 const changePaths = (change: TrackedChange): string[] => [...new Set([change.from, change.path].filter((p): p is string => !!p))]
-const literal = (path: string): string => `:(exclude,literal)${path}`
+// Pathspecs are root-relative (:/ and top) because name-status and numstat paths are, whatever the cwd.
+const excludeSpec = (path: string): string => `:(top,exclude,literal)${path}`
+const onlySpec = (path: string): string => `:(top,literal)${path}`
+const MAX_PATHSPEC_ARGS = 16_000
+const MAX_PIECEMEAL = 500
+const PIECEMEAL_PARALLEL = 4
 
 const asDiff = (change: TrackedChange, skipped: FileDiff['skipped'], unreviewed?: string): FileDiff => ({
   path: change.path,
@@ -215,20 +226,26 @@ function appendPatch(patch: string, more: string): string {
 async function trackedDiffs(cwd: string, baseSha: string, changes: readonly TrackedChange[]): Promise<{ patch: string; excluded: FileDiff[] }> {
   let patch = ''
   const excluded: FileDiff[] = []
-  for (const change of changes) {
-    const r = await exec
-      .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', ...changePaths(change)], { cwd })
-      .catch((e: unknown) => e as Error)
-    if (r instanceof Error || r.code !== 0) {
-      const why = r instanceof Error ? r.message : firstLine(r.stderr)
-      excluded.push(asDiff(change, /printed too much/.test(why) ? 'large' : 'unreviewed', /printed too much/.test(why) ? undefined : 'diff failed'))
-      continue
-    }
-    if (patch.length + r.stdout.length > MAX_OUTPUT) {
-      excluded.push(asDiff(change, 'unreviewed', 'diff output budget'))
-      continue
-    }
-    patch = appendPatch(patch, r.stdout)
+  // Bounded: one git per file must not run unbounded or serially for a huge change; the rest is named, not dropped.
+  const some = changes.slice(0, MAX_PIECEMEAL)
+  for (const change of changes.slice(MAX_PIECEMEAL)) excluded.push(asDiff(change, 'unreviewed', 'collection limit'))
+  for (let at = 0; at < some.length; at += PIECEMEAL_PARALLEL) {
+    const batch = some.slice(at, at + PIECEMEAL_PARALLEL)
+    const results = await Promise.all(
+      batch.map((change) =>
+        exec
+          .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', ...changePaths(change).map(onlySpec)], { cwd })
+          .catch((e: unknown) => e as Error)
+      )
+    )
+    batch.forEach((change, i) => {
+      const r = results[i] as RunResult | Error
+      if (r instanceof Error || r.code !== 0) {
+        const why = r instanceof Error ? r.message : firstLine(r.stderr)
+        excluded.push(asDiff(change, /printed too much/.test(why) ? 'large' : 'unreviewed', /printed too much/.test(why) ? undefined : 'diff failed'))
+      } else if (patch.length + r.stdout.length > MAX_OUTPUT) excluded.push(asDiff(change, 'unreviewed', 'diff output budget'))
+      else patch = appendPatch(patch, r.stdout)
+    })
   }
   return { patch, excluded }
 }
@@ -262,7 +279,7 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   const reviewable: TrackedChange[] = []
   for (const change of tracked) {
     const credential = changePaths(change).some(credentialPath)
-    const skipped = credential ? 'unreviewed' : LOCKFILE.test(change.path) ? 'lockfile' : change.adds + change.dels > MAX_CHANGED_LINES ? 'large' : undefined
+    const skipped = credential ? 'unreviewed' : changePaths(change).some((p) => LOCKFILE.test(p)) ? 'lockfile' : change.adds + change.dels > MAX_CHANGED_LINES ? 'large' : undefined
     if (skipped) excluded.push(asDiff(change, skipped, credential ? CREDENTIAL_REASON : undefined))
     else reviewable.push(change)
   }
@@ -270,7 +287,11 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   const exclusions = [...new Set(excluded.flatMap((file) => (file.from ? [file.from, file.path] : [file.path])))]
   let patch = ''
   try {
-    patch = await git(cwd, 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', '.', ...exclusions.map(literal))
+    // git diff has no --pathspec-from-file, and one argv entry per excluded file can pass the OS limit
+    // (about 32K characters on Windows): past a budget, collect change by change instead.
+    const specs = exclusions.map(excludeSpec)
+    if (specs.reduce((n, spec) => n + spec.length + 1, 0) > MAX_PATHSPEC_ARGS) throw new Error('printed too much: pathspec list too long')
+    patch = await git(cwd, 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', ':/', ...specs)
   } catch (e) {
     // A huge aggregate diff must not lose every file: collect one change at a time and classify only the overflow.
     if (!(e instanceof Error) || !e.message.includes('printed too much')) throw e

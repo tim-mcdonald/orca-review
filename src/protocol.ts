@@ -159,11 +159,16 @@ export type AgentOptions = {
   models: Record<string, AgentModels>
 }
 
+/** Reviewers whose read access is a blocklist, not a confinement to the workspace; the panel warns about them. */
+export const UNCONFINED_REVIEWERS: readonly string[] = ['devin']
+
 /** What the sidebar panel shows for the focused workspace. */
 export type PanelState = {
   workspace: { id: string; name: string } | null
   review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr' | 'verification' | 'coverage'> & {
     phase: Phase
+    /** Set when the review file failed integrity checks and was ignored; says why. */
+    reviewRejected?: string
   } | null
 }
 

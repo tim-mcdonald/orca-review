@@ -171,24 +171,51 @@ export async function readAgentModels(
   }
 }
 
+/** Orca ids are matched case-insensitively against the launch catalog (ids may hold '-' or '.'); older hosts get the id as typed. */
+export async function resolveAgentId(orca: OrcaWorkerApi, workspaceId: string, agent: string): Promise<string> {
+  if (!hasAgentLaunchCatalog(orca)) return agent
+  const catalog = await readAgentCatalog(orca, workspaceId).catch(() => null)
+  return catalog?.find((entry) => entry.id.toLowerCase() === agent.toLowerCase())?.id ?? agent
+}
+
 /** Launches through Orca, using host-managed model/effort preferences only when the host advertises that API. */
 export async function launchAgentWithPreferences(
   orca: OrcaWorkerApi,
   params: { workspaceId: string; agent: string; prompt?: string; model?: string; effort?: string }
 ): Promise<{ terminalId: string }> {
   const supported = hasAgentLaunchCatalog(orca)
+  const agent = await resolveAgentId(orca, params.workspaceId, params.agent)
   let model = params.model
   if (supported && !model && params.effort) {
-    const models = await readAgentModels(orca, params.workspaceId, params.agent).catch(() => null)
+    const models = await readAgentModels(orca, params.workspaceId, agent).catch(() => null)
     model = (models?.models.find((row) => row.isDefault) ?? models?.models[0])?.id
   }
+  const listTerminals = async (): Promise<{ terminalId: string; agent: string }[] | null> => {
+    try {
+      const answer = record(await host(orca).call('agents.list', { workspaceId: params.workspaceId }))
+      return (Array.isArray(answer?.agents) ? answer.agents : []).flatMap((row) => {
+        const id = text(record(row)?.terminalId)
+        return id ? [{ terminalId: id, agent: text(record(row)?.agent) }] : []
+      })
+    } catch {
+      return null
+    }
+  }
+  const before = await listTerminals()
   const result = await host(orca).call('agent.launch', {
     workspaceId: params.workspaceId,
-    agent: params.agent,
+    agent,
     ...(params.prompt ? { prompt: params.prompt } : {}),
     ...(supported && model ? { model, ...(params.effort ? { effort: params.effort } : {}) } : {})
   })
   const terminalId = text(record(result)?.terminalId)
-  if (!terminalId) throw new Error('Orca did not name the agent terminal it launched')
-  return { terminalId }
+  if (terminalId) return { terminalId }
+  // The agent started but Orca did not say where: close the one new terminal for it if it can be found.
+  const known = new Set((before ?? []).map((row) => row.terminalId))
+  const fresh = ((await listTerminals()) ?? []).filter((row) => !known.has(row.terminalId) && row.agent.toLowerCase() === agent.toLowerCase())
+  if (before && fresh.length === 1) {
+    const closed = await host(orca).call('terminal.close', { terminalId: fresh[0].terminalId }).then(() => true, () => false)
+    if (closed) throw new Error('Orca did not name the agent terminal it launched; the stray terminal was closed')
+  }
+  throw new Error('Orca did not name the agent terminal it launched; the agent may still be running, so check the workspace terminals')
 }

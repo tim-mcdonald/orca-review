@@ -159,7 +159,12 @@ async function gitlab(cwd: string, linked?: string): Promise<Found | null> {
   let nodes: unknown[] | null = Array.isArray(obj(mr.discussions).nodes) ? list(obj(mr.discussions).nodes) : null
   let page = obj(obj(mr.discussions).pageInfo)
   for (let n = 1; nodes && page.hasNextPage && n < 10; n++) {
-    const more = obj(obj(obj(obj((await json('glab', [...graphql(host, DISCUSSIONS, path, iid), '-f', `after=${String(page.endCursor)}`], cwd))?.data).project).mergeRequest).discussions)
+    // No cursor to continue from: the rest cannot be read, so the threads are unknown.
+    if (typeof page.endCursor !== 'string' || !page.endCursor) {
+      nodes = null
+      break
+    }
+    const more = obj(obj(obj(obj((await json('glab', [...graphql(host, DISCUSSIONS, path, iid), '-f', `after=${page.endCursor}`], cwd))?.data).project).mergeRequest).discussions)
     nodes = Array.isArray(more.nodes) ? [...nodes, ...more.nodes] : null
     page = obj(more.pageInfo)
   }
@@ -192,7 +197,7 @@ async function gitlab(cwd: string, linked?: string): Promise<Found | null> {
   for (const t of list(nodes).map(obj)) {
     const first = obj(list(obj(t.notes).nodes)[0])
     const author = String(obj(first.author).username ?? '')
-    if (!t.resolvable || t.resolved || !first.url || author === viewer) continue
+    if (!t.resolvable || t.resolved || !first.url || author.toLowerCase() === viewer.toLowerCase()) continue
     // A thread on no line of the diff, or on a removed one, is about the file or the whole change.
     const position = obj(first.position)
     threads.push({ url: String(first.url), author, body: String(first.body ?? ''), path: String(position.newPath ?? ''), line: typeof position.newLine === 'number' ? position.newLine : undefined })

@@ -12,8 +12,9 @@ const RISKS: readonly RiskLevel[] = ['low', 'medium', 'high', 'critical']
 /** Eight random bytes as hex, available in both the worker and the editor frame. */
 function randomHex(): string {
   const bytes = new Uint8Array(8)
-  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes)
-  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  // The nonce fences untrusted diff text in the prompt: a guessable one is worse than none.
+  if (!globalThis.crypto?.getRandomValues) throw new Error('No secure random source is available to build the review prompt')
+  globalThis.crypto.getRandomValues(bytes)
   return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 

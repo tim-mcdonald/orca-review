@@ -4,7 +4,7 @@
 import { coverageGaps, fixTargets, inlineOk, phaseOf, phaseText, postable, postPreview, prNoun, prRef } from '../src/guide'
 import { canonicalJson, integrityStorageKey } from '../src/integrity'
 import { restoreFocus, snapshotFocus } from './focus'
-import { hmacSha256Hex } from './hmac'
+import { hmacSha256 } from './hmac'
 import {
   SCHEMA,
   type FileDiff,
@@ -29,6 +29,8 @@ let asking = ''
 /** What is typed in that box so far: every redraw builds a new input. */
 let question = ''
 let notice = ''
+/** Why a review file that exists is not shown (failed verification, missing key), or ''. */
+let rejection = ''
 /** The notice is good news (a review was sent), not a refusal. */
 let good = false
 /** The review being written for the pull request, or null. Kept here: every save redraws the tab. */
@@ -103,26 +105,23 @@ const request = orca.plugin.request.bind(orca.plugin)
 
 type StoredReview = Review & { integrity?: string }
 
-const hexBytes = (hex: string): Uint8Array<ArrayBuffer> => new Uint8Array((hex.match(/../g) ?? []).map((byte) => parseInt(byte, 16)))
-const hexOf = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+type Trust = { review: Review; problem?: undefined } | { review: null; problem: string }
 
-async function hmacSha256(secretHex: string, text: string): Promise<string> {
-  if (!/^[0-9a-f]{64}$/.test(secretHex)) return ''
-  const keyBytes = hexBytes(secretHex)
-  const data = new TextEncoder().encode(text)
-  const subtle = globalThis.crypto?.subtle
-  if (!subtle) return hmacSha256Hex(keyBytes, data)
-  const key = await subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-  return hexOf(await subtle.sign('HMAC', key, data))
-}
+/** Workspace of the last review this tab verified: the frame is not told its workspace, so a later file may not switch it. */
+let pinnedWorkspace = ''
 
 /** The review file is inside the workspace, so the tab verifies the worker's tag before drawing it. */
-async function trustedReview(stored: StoredReview): Promise<Review | null> {
-  if (typeof stored.integrity !== 'string' || typeof stored.workspaceId !== 'string') return null
+async function trustedReview(stored: StoredReview): Promise<Trust> {
+  const bad = (problem: string): Trust => ({ review: null, problem })
+  if (typeof stored.integrity !== 'string' || typeof stored.workspaceId !== 'string') return bad('This review file is unsigned, so it is not shown. Run the review again.')
   const secret = await orca.storage.get(integrityStorageKey(stored.workspaceId)).catch(() => null)
-  if (typeof secret !== 'string') return null
+  if (typeof secret !== 'string') return bad('The key that signs this review is missing, so it is not shown. Run the review again.')
   const { integrity, ...unsigned } = stored
-  return (await hmacSha256(secret, canonicalJson(unsigned))) === integrity ? (unsigned as Review) : null
+  if ((await hmacSha256(secret, canonicalJson(unsigned))) !== integrity) return bad('This review file failed verification (it was edited or is corrupt), so it is not shown. Run the review again.')
+  if (pinnedWorkspace && pinnedWorkspace !== stored.workspaceId) return bad('This review belongs to a different workspace, so it is not shown.')
+  if (review && review.workspaceId === stored.workspaceId && stored.round < review.round) return bad('This review file is older than the one shown, so it was ignored.')
+  pinnedWorkspace = stored.workspaceId
+  return { review: unsigned as Review }
 }
 const where = (f: Finding): string => (f.line ? `${f.file}:${f.line}` : f.file)
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -709,11 +708,11 @@ function render(): void {
   }
   const r = review
   if (!r) {
-    root.replaceChildren(el('p', 'muted', 'This file is not a Review Loop review.'))
+    root.replaceChildren(rejection ? el('div', 'notice', '', icon('warning'), el('p', '', rejection)) : el('p', 'muted', 'This file is not a Review Loop review.'))
     restore()
     return
   }
-  const problem = notice || r.error
+  const problem = notice || rejection || r.error
   // Commits landed after the review: its lines and findings are about older code.
   const moved = r.state !== 'reviewing' && !r.fix && r.headNow && r.headNow !== r.headSha
   const readiness = readinessView(r)
@@ -792,12 +791,15 @@ orca.document?.onDidChange((doc) => {
   // may stay there while its replacement is checked; a malformed or forged replacement clears it.
   if (!stored) {
     review = null
+    rejection = ''
     render()
     return
   }
   void trustedReview(stored).then((trusted) => {
     if (turn !== documentTurn) return
-    review = trusted
+    // A rollback keeps the newer review on screen; every other rejection clears it.
+    if (trusted.review || !review || review.workspaceId !== stored.workspaceId) review = trusted.review
+    rejection = trusted.problem ?? ''
     render()
     // Once per tab: the pull request and HEAD may have moved since the file was written.
     if (review && review.state !== 'reviewing' && !synced) {

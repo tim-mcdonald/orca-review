@@ -210,6 +210,28 @@ Orcas the panel can still use `orca agent installed --json` to offer the install
 but model and effort stay in the text settings because those hosts cannot carry them through
 `agent.launch`.
 
+## Agent compatibility
+
+| Reviewer setting | Runs | Read-only enforced | Reads outside workspace |
+| --- | --- | --- | --- |
+| `claude`, `pi`, `opencode`, `agy` / `antigravity` | headless CLI adapter | yes | blocked |
+| `devin` | headless CLI adapter | yes (no writes or execution) | **allowed**, see below |
+| `terminal:<agent>` | any agent in Orca's launch catalog, in a normal terminal | no, prompt only | not restricted |
+
+`terminal:<agent>` ids are matched case-insensitively against Orca's agent catalog, so ids with `-`
+or `.` work. Older Orcas without the catalog launch the id as typed; they apply the agent's default
+model and effort. The settings accept ids up to 80 characters. The plugin uses only Node APIs with
+fallbacks (for example `O_NOFOLLOW` is skipped on Windows), so it runs on macOS, Linux and Windows.
+
+**Devin residual risk.** The Devin adapter cannot confine reads to the workspace, so a prompt-injected
+review can read non-credential files elsewhere on the computer. The Review panel warns when Devin
+(directly or as `terminal:devin`) is the reviewer. Credential-shaped files (keys, `.env`, cloud and
+token files) are excluded from the diff and absent from the mirrors Devin reads, but that does not
+cover files outside the workspace.
+
+**Capability note.** `terminal:send` stays in the manifest: Orca's `terminal.close`, which Cancel fix
+and the stray-terminal cleanup use, needs it.
+
 ## Limits
 
 - Direct headless reviewers are limited to Claude Code, Pi, OpenCode, Antigravity CLI and Devin

@@ -82,3 +82,16 @@ export function hmacSha256Bytes(key: Uint8Array, data: Uint8Array): Uint8Array {
 const hex = (bytes: Uint8Array): string => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 export const sha256Hex = (data: Uint8Array): string => hex(sha256Bytes(data))
 export const hmacSha256Hex = (key: Uint8Array, data: Uint8Array): string => hex(hmacSha256Bytes(key, data))
+
+const hexBytes = (hexText: string): Uint8Array<ArrayBuffer> => new Uint8Array((hexText.match(/../g) ?? []).map((byte) => parseInt(byte, 16)))
+
+/** HMAC-SHA256 under a 64-char hex secret (decoded to 32 bytes, as the worker signs); '' for a malformed secret. */
+export async function hmacSha256(secretHex: string, text: string): Promise<string> {
+  if (!/^[0-9a-f]{64}$/.test(secretHex)) return ''
+  const keyBytes = hexBytes(secretHex)
+  const data = new TextEncoder().encode(text)
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) return hmacSha256Hex(keyBytes, data)
+  const key = await subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return hex(new Uint8Array(await subtle.sign('HMAC', key, data)))
+}

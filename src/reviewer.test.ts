@@ -6,6 +6,7 @@ import { assert, test } from 'orca/testing'
 import * as ts from 'typescript'
 import { exec, type RunOptions, type RunResult } from './git'
 import { askReviewer, reviewerAgent } from './reviewer'
+import { UNCONFINED_REVIEWERS } from './protocol'
 
 
 function workspace(): string {
@@ -56,7 +57,8 @@ test('claude runs headless with confined read tools and decodes the result envel
   }
   assert.equal(settings.disableAllHooks, true)
   assert.equal(settings.permissions?.blockReadsOutsideWorkingDirectories, true)
-  for (const rule of ['Read(.env)', 'Read(.env.*)', 'Read(.ssh/**)', 'Read(.aws/**)', 'Read(*.pem)', 'Read(.npmrc)'])
+  // Case-insensitive in effect: every letter is a [xX] class.
+  for (const rule of ['Read(.[eE][nN][vV])', 'Read(.[eE][nN][vV].*)', 'Read(**/.[sS][sS][hH]/**)', 'Read(**/.[gG][iI][tT]/**)', 'Read(*.[pP][eE][mM])', 'Read(*.[tT][fF][vV][aA][rR][sS])'])
     assert.ok(settings.permissions?.deny?.includes(rule), rule)
 })
 
@@ -83,6 +85,7 @@ test('pi reads the prompt on stdin, disables project resources, and loads only t
   assert.match(extension, /realpath/)
   assert.match(extension, /\.env/)
   assert.match(extension, /tool_result/)
+  assert.ok(!extension.includes("'grep'"))
   const parsed = ts.transpileModule(extension, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
     reportDiagnostics: true,
@@ -110,8 +113,12 @@ test('pi reads the prompt on stdin, disables project resources, and loads only t
   assert.equal((await toolCall({ toolName: 'read', input: { path: '.env' } }, { cwd: root }))?.block, true)
   assert.equal((await toolCall({ toolName: 'read', input: { path: '../outside' } }, { cwd: root }))?.block, true)
   assert.equal((await toolCall({ toolName: 'read', input: { path: 'a.ts' } }, { cwd: root }))?.block, undefined)
+  for (const path of ['~/.pi/agent/auth.json', '@a.ts', 'a.ts\0.env'])
+    assert.equal((await toolCall({ toolName: 'read', input: { path } }, { cwd: root }))?.block, true, path)
+  assert.equal((await toolCall({ toolName: 'grep', input: { path: '.' } }, { cwd: root }))?.block, true)
+  assert.equal((await toolCall({ toolName: 'read', input: { path: '.git/config' } }, { cwd: root }))?.block, true)
   assert.equal(
-    toolResult({ toolName: 'grep', content: [{ type: 'text', text: '.aws/credentials:1: aws_secret_access_key=workspace-secret' }] })?.isError,
+    toolResult({ toolName: 'read', content: [{ type: 'text', text: '-----BEGIN PRIVATE KEY-----' }] })?.isError,
     true
   )
   rmSync(root, { recursive: true, force: true })
@@ -151,6 +158,8 @@ test('opencode uses a plugin-owned read-only reviewer config and joins text even
   const readAllow = rules.findIndex((r) => r.action === 'read' && r.effect === 'allow')
   assert.ok(rules.findIndex((r) => r.action === 'read' && r.resource === '*.env' && r.effect === 'deny') > readAllow)
   assert.ok(rules.findIndex((r) => r.action === 'read' && r.resource === '*.env.*' && r.effect === 'deny') > readAllow)
+  for (const resource of ['*.git/*', '*.tfvars', '*terraform.tfstate*', '*kubeconfig', '*service-account*.json'])
+    assert.ok(rules.some((r) => r.action === 'read' && r.resource === resource && r.effect === 'deny'), resource)
   // OpenCode's grep permission names the search regex, not the path, so it cannot be confined to
   // non-secret files. The reviewer gets read/glob/list only.
   assert.equal(rules.some((r) => r.action === 'grep' && r.effect === 'allow'), false)
@@ -272,9 +281,10 @@ test('devin uses prompt and permission files instead of argv or project instruct
   assert.ok(parsed.permissions.deny.includes('Write(**)'))
   assert.ok(parsed.permissions.deny.includes('mcp__*'))
   assert.ok(parsed.permissions.deny.includes('web_search'))
-  assert.ok(parsed.permissions.deny.includes('Read(**/.env*)'))
+  assert.ok(parsed.permissions.deny.includes('Read(**/.env.*)'))
+  assert.ok(parsed.permissions.deny.includes('Read(**/.git/**)'))
   assert.ok(parsed.permissions.deny.includes('Read(~/.ssh/**)'))
-  for (const rule of ['Read(~/.claude/**)', 'Read(~/.config/opencode/**)', 'Read(~/.config/gcloud/**)', 'Read(~/.codex/**)', 'Read(~/.gemini/**)', 'Read(~/.zsh_history)', 'Read(~/.npmrc)', 'Read(/proc/**)'])
+  for (const rule of ['Read(~/.claude/**)', 'Read(~/.config/opencode/**)', 'Read(~/.config/gcloud/**)', 'Read(~/.codex/**)', 'Read(~/.gemini/**)', 'Read(~/.zsh_history)', 'Read(~/.npmrc)', 'Read(/proc/**)', 'Read(~/.local/share/opencode/**)', 'Read(~/.terraform.d/**)', 'Read(~/.azure/**)', 'Read(~/Library/Keychains/**)', 'Read(~/.pi/**)'])
     assert.ok(parsed.permissions.deny.includes(rule), rule)
   assert.notEqual(shadow, dir)
   assert.equal(shadowHasDevin, false)
@@ -300,4 +310,41 @@ test('backend failures name the selected agent', async () => {
     ),
     /pi failed: broken auth/
   )
+})
+
+test('shadow workspace skips generated dirs, nested customizations stay, links and oversize are handled', async () => {
+  const dir = workspace()
+  mkdirSync(join(dir, 'node_modules'))
+  writeFileSync(join(dir, 'node_modules', 'x.js'), 'x')
+  mkdirSync(join(dir, 'src'))
+  writeFileSync(join(dir, 'src', 'AGENTS.md'), 'nested docs')
+  writeFileSync(join(dir, '.env.example'), 'KEY=\n')
+  const outside = mkdtempSync(join(tmpdir(), 'review-loop-outside-'))
+  writeFileSync(join(outside, 'secret.txt'), 'outside')
+  let linked = true
+  try {
+    symlinkSync(outside, join(dir, 'dirlink'), 'dir')
+  } catch {
+    linked = false // Windows without link privilege
+  }
+  const seen: Record<string, boolean> = {}
+  await fake(
+    (_cmd, _args, options) => {
+      const shadow = options?.cwd ?? ''
+      seen.modules = existsSync(join(shadow, 'node_modules'))
+      seen.nested = existsSync(join(shadow, 'src', 'AGENTS.md'))
+      seen.example = existsSync(join(shadow, '.env.example'))
+      seen.link = existsSync(join(shadow, 'dirlink'))
+      return { code: 0, stdout: '{"summary":"devin"}\n', stderr: '' }
+    },
+    () => askReviewer(dir, 'review', '', 'devin')
+  )
+  assert.equal(seen.modules, false)
+  assert.equal(seen.nested, true)
+  assert.equal(seen.example, true)
+  if (linked) assert.equal(seen.link, false)
+
+  rmSync(dir, { recursive: true, force: true })
+  rmSync(outside, { recursive: true, force: true })
+  assert.deepEqual(UNCONFINED_REVIEWERS, ['devin'])
 })

@@ -101,3 +101,40 @@ test('refuses a launch answer that does not name its terminal', async () => {
     /did not name the agent terminal/
   )
 })
+
+test('closes the stray terminal when a launch does not name it, and resolves the catalog id case-insensitively', async () => {
+  const calls: { method: string; params: Record<string, unknown> }[] = []
+  let launched = false
+  const orca = {
+    host: {
+      has: (method: string) => method === 'agents.catalog' || method === 'agents.models',
+      call: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params })
+        if (method === 'agents.catalog')
+          return { agents: [{ id: 'my-agent.v2', name: 'My', default: false, launch: { surfaces: ['terminal'] } }] }
+        if (method === 'agent.launch') {
+          launched = true
+          return {}
+        }
+        if (method === 'agents.list')
+          return { agents: launched ? [{ terminalId: 'stray', agent: 'my-agent.v2', state: 'working' }] : [] }
+        return {}
+      }
+    }
+  } as unknown as OrcaWorkerApi
+  await assert.rejects(
+    launchAgentWithPreferences(orca, { workspaceId: 'w1', agent: 'My-Agent.V2', prompt: 'x' }),
+    /stray terminal was closed/
+  )
+  assert.equal(calls.find((c) => c.method === 'agent.launch')?.params.agent, 'my-agent.v2')
+  assert.deepEqual(calls.find((c) => c.method === 'terminal.close')?.params, { terminalId: 'stray' })
+})
+
+test('says the agent may still be running when the stray terminal cannot be found', async () => {
+  const modern = fakeHost(false)
+  modern.orca.host.call = async () => ({ terminalId: '' })
+  await assert.rejects(
+    launchAgentWithPreferences(modern.orca, { workspaceId: 'w1', agent: 'codex' }),
+    /may still be running/
+  )
+})

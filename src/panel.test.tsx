@@ -162,3 +162,17 @@ test('hides the dynamic picker on older hosts', async () => {
   assert.equal(view.find({ type: 'Collapsible', text: /Agent preferences/ }), null)
   await view.unmount()
 })
+
+test('warns when the reviewer can read outside the workspace and when the review file was rejected', async () => {
+  const rejected: PanelState = { ...ready, review: { ...ready.review!, reviewRejected: 'The review file failed its integrity check.' } }
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { reviewerAgent: 'terminal:Devin' },
+      requests: { 'review.state': () => rejected, 'review.agentOptions': { supported: false, agents: [], models: {} } }
+    })
+  })
+  await view.settled()
+  assert.ok(view.find({ type: 'Callout', text: /outside the workspace/ }))
+  assert.ok(view.find({ type: 'Callout', text: /integrity check/ }))
+  await view.unmount()
+})

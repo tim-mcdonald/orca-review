@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeF
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { collectDiff, exec } from './git'
+import { assertRef, collectDiff, exec, parseNameStatus, parseNumstat } from './git'
 
 function repo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'review-loop-git-'))
@@ -96,4 +96,81 @@ test('a timed-out command kills the descendant processes it spawned', async () =
     }
   }
   assert.equal(alive, false)
+})
+
+test('many excluded files fall back to per-change diffs instead of a huge argv', async () => {
+  const dir = repo()
+  for (let n = 0; n < 800; n++) {
+    mkdirSync(join(dir, `pkg-${n}`))
+    writeFileSync(join(dir, `pkg-${n}`, 'yarn.lock'), `lock ${n}\n`)
+  }
+  writeFileSync(join(dir, 'a.ts'), 'export const a = 2\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'many'], { cwd: dir })
+  const realRun = exec.run
+  let longest = 0
+  exec.run = (cmd, args, options) => {
+    longest = Math.max(longest, args.length)
+    return realRun(cmd, args, options)
+  }
+  try {
+    const diff = await collectDiff(dir, 'main')
+    assert.equal(diff.excluded.filter((f) => f.skipped === 'lockfile').length, 800)
+    assert.match(diff.patch, /export const a = 2/)
+    assert.equal(diff.patch.includes('lock 1'), false)
+    assert.ok(longest < 40)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('collection from a subdirectory still covers and excludes root-relative paths', async () => {
+  const dir = repo()
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'sub', 'yarn.lock'), 'lock\n')
+  writeFileSync(join(dir, 'a.ts'), 'export const a = 3\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'sub'], { cwd: dir })
+  const diff = await collectDiff(join(dir, 'sub'), 'main')
+  assert.match(diff.patch, /export const a = 3/)
+  assert.equal(diff.patch.includes('yarn.lock'), false)
+  assert.equal(diff.excluded.some((f) => f.path === 'sub/yarn.lock' && f.skipped === 'lockfile'), true)
+})
+
+test('a lockfile renamed to another name is still classified as a lockfile', async () => {
+  const dir = repo()
+  writeFileSync(join(dir, 'yarn.lock'), Array.from({ length: 30 }, (_, i) => `entry ${i}`).join('\n') + '\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'lock'], { cwd: dir })
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  execFileSync('git', ['merge', '-q', 'feature'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'other'], { cwd: dir })
+  execFileSync('git', ['mv', 'yarn.lock', 'deps.txt'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'rename'], { cwd: dir })
+  const diff = await collectDiff(dir, 'main')
+  assert.equal(diff.excluded.some((f) => f.path === 'deps.txt' && f.skipped === 'lockfile'), true)
+})
+
+test('refs that git would read as options are refused, including the forge base branch', async () => {
+  assert.throws(() => assertRef('--output=/tmp/x'))
+  assert.equal(assertRef('origin/main'), 'origin/main')
+  const dir = repo()
+  const diff = await collectDiff(dir, '', '--upload-pack=x')
+  assert.equal(diff.base, 'main')
+  await assert.rejects(collectDiff(dir, '-x'), /was not found/)
+})
+
+test('name-status and numstat parsing handles renames, copies, binary rows and odd paths', () => {
+  const status = parseNameStatus(['R100', 'old.ts', 'new.ts', 'C75', 'src.ts', 'copy.ts', 'D', 'gone.ts', 'M', 'we ird\tname.ts', ''].join('\0'))
+  assert.deepEqual(status, [
+    { path: 'new.ts', from: 'old.ts', status: 'renamed', adds: 0, dels: 0 },
+    { path: 'copy.ts', from: 'src.ts', status: 'added', adds: 0, dels: 0 },
+    { path: 'gone.ts', status: 'deleted', adds: 0, dels: 0 },
+    { path: 'we ird\tname.ts', status: 'modified', adds: 0, dels: 0 }
+  ])
+  const stats = parseNumstat(['1\t2\tplain.ts', '-\t-\timg.png', '3\t4\t', 'old.ts', 'new.ts', ''].join('\0'))
+  assert.deepEqual(stats.get('plain.ts'), { adds: 1, dels: 2 })
+  assert.deepEqual(stats.get('img.png'), { adds: 0, dels: 0 })
+  assert.deepEqual(stats.get('new.ts'), { adds: 3, dels: 4 })
+  assert.equal(stats.has('old.ts'), false)
 })

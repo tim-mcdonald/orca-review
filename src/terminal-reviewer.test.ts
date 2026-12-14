@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { TERMINAL_REVIEWER_PROMPT, askOrcaTerminalReviewer, terminalTiming } from './terminal-reviewer'
+import { MAX_REPLY_BYTES, TERMINAL_REVIEWER_PROMPT, askOrcaTerminalReviewer, terminalReviewerAgent, terminalTiming } from './terminal-reviewer'
 
 
 test('the terminal reviewer does not consume a reply while its content is still changing', async () => {
@@ -83,4 +83,35 @@ test('the terminal reviewer refuses a symlinked prompt path instead of writing t
 
   await assert.rejects(askOrcaTerminalReviewer(orca, { id: 'w1', path: dir }, 'secret prompt', 'claude'), /link/)
   assert.equal(existsSync(outside), false)
+})
+
+test('the terminal reviewer refuses an oversized reply', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-loop-terminal-')))
+  mkdirSync(join(dir, '.orca', 'review-loop'), { recursive: true })
+  const reply = join(dir, '.orca', 'review-loop', 'reviewer-reply.json')
+  const orca = {
+    host: {
+      has: () => false,
+      call: async (method: string) => {
+        // The stale reply is removed before launch, so the oversized one appears with the launch.
+        if (method === 'agent.launch') {
+          writeFileSync(reply, 'x'.repeat(MAX_REPLY_BYTES + 1))
+          return { terminalId: 't-review' }
+        }
+        return { agents: [{ terminalId: 't-review', title: null, agent: 'codex', state: 'done', stateStartedAt: 0 }] }
+      }
+    }
+  } as unknown as OrcaWorkerApi
+  const timing = { ...terminalTiming }
+  terminalTiming.pollMs = 0
+  try {
+    await assert.rejects(askOrcaTerminalReviewer(orca, { id: 'w1', path: dir }, 'p', 'codex'), /larger than/)
+  } finally {
+    Object.assign(terminalTiming, timing)
+  }
+})
+
+test('terminal reviewer agent ids keep their case, dashes and dots', () => {
+  assert.equal(terminalReviewerAgent(' Terminal:My-Agent.v2 '), 'My-Agent.v2')
+  assert.equal(terminalReviewerAgent('claude'), null)
 })
