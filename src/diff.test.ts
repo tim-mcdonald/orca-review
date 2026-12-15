@@ -76,3 +76,11 @@ test('a file with too many changed lines is listed without its hunks', () => {
   assert.equal(files[0]?.skipped, 'large')
   assert.equal(hunks.length, 0)
 })
+
+
+test('a mode-only change is visible as file metadata', () => {
+  const { files, hunks } = parseDiff('diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n')
+  assert.deepEqual(files[0]?.modeChange, { from: '100644', to: '100755' })
+  assert.equal(files[0]?.skipped, undefined)
+  assert.equal(hunks.length, 0)
+})

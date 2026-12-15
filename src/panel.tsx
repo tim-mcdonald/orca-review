@@ -22,7 +22,7 @@ import {
   type PanelContext
 } from 'orca'
 import { coverageGaps, fixTargets, phaseText, prText } from './guide'
-import type { AgentOptions, Finding, PanelState } from './protocol'
+import { UNCONFINED_REVIEWERS, type AgentOptions, type Finding, type PanelState } from './protocol'
 
 const state = atom<PanelState | null>(null)
 const failure = atom('')
@@ -37,11 +37,14 @@ const DIRECT_REVIEWERS: readonly { value: string; label: string }[] = [
   { value: 'pi', label: 'Pi (read-only)' },
   { value: 'opencode', label: 'OpenCode (read-only)' },
   { value: 'agy', label: 'Antigravity (read-only)' },
-  { value: 'devin', label: 'Devin (read-only)' }
+  { value: 'devin', label: 'Devin (reads outside workspace)' }
 ]
 
+
+const isTerminalReviewer = (reviewer: string): boolean => reviewer.toLowerCase().startsWith('terminal:')
+
 const backendAgent = (reviewer: string): string =>
-  reviewer.startsWith('terminal:') ? reviewer.slice('terminal:'.length) : reviewer === 'agy' ? 'antigravity' : reviewer
+  isTerminalReviewer(reviewer) ? reviewer.slice('terminal:'.length) : reviewer === 'agy' ? 'antigravity' : reviewer
 
 const backendAgents = (reviewer: string): string[] => {
   const backend = backendAgent(reviewer)
@@ -119,7 +122,7 @@ async function choose(key: string, value: string): Promise<void> {
   await refreshAll()
 }
 
-async function act(name: 'review.run' | 'review.open' | 'review.fix'): Promise<void> {
+async function act(name: 'review.run' | 'review.open' | 'review.fix' | 'review.cancelFix'): Promise<void> {
   set(failure, '')
   try {
     await plugin.request(name, {})
@@ -184,15 +187,16 @@ export default function Panel() {
   const open = all.filter((f) => f.severity !== 'info')
   // Threads from the pull request are open too, but go to an agent one at a time, from the tab.
   const fixable = r ? fixTargets(r).length : 0
-  const notes = all.length - fixable
+  const notes = all.filter((f) => f.severity === 'info').length
   const fixing = r?.findings.filter((f) => f.status === 'fixing').length ?? 0
   const verification = r?.verification
   const gaps = coverageGaps(r?.coverage)
   const busy = r && phaseText(r.phase, r.findings)
   const reviewer = prefs.reviewerAgent || 'claude'
   const fixingAgent = prefs.agent || 'claude'
-  const terminalReviewer = reviewer.startsWith('terminal:')
+  const terminalReviewer = isTerminalReviewer(reviewer)
   const reviewerBackend = backendAgent(reviewer)
+  const unconfined = UNCONFINED_REVIEWERS.includes(reviewerBackend.trim().toLowerCase())
   const catalogAgents = catalog?.supported ? catalog.agents : []
   const reviewerModelAgent = backendAgents(reviewer).find((agent) => catalog?.models[agent]) ?? reviewerBackend
   const reviewerModels = catalog?.models[reviewerModelAgent]?.models ?? []
@@ -247,7 +251,18 @@ export default function Panel() {
         )}
       </Row>
       {error && <Callout tone="danger">{error}</Callout>}
-      {r?.state === 'error' && (
+      {unconfined && (
+        <Callout tone="warning" title="Reviewer can read outside the workspace">
+          {reviewerBackend} is not confined to the workspace, so a prompt-injected review can read other files on this
+          computer. Choose another reviewer for code you do not trust.
+        </Callout>
+      )}
+      {r?.reviewRejected && (
+        <Callout tone="danger" title="Review file rejected">
+          {r.reviewRejected}
+        </Callout>
+      )}
+      {r?.state === 'error' && !r.reviewRejected && (
         <Callout tone="danger" title="Review failed">
           {r.error ?? 'The reviewer did not answer.'}
         </Callout>
@@ -272,6 +287,11 @@ export default function Panel() {
         {r?.phase === 'idle' && r.state === 'ready' && fixable > 0 && (
           <Button variant="outline" icon="agent" onPress={() => act('review.fix')}>
             Fix {fixable} with agent
+          </Button>
+        )}
+        {(r?.phase === 'starting' || r?.phase === 'fixing') && (
+          <Button variant="outline" icon="close" onPress={() => act('review.cancelFix')}>
+            Cancel fix
           </Button>
         )}
       </Row>

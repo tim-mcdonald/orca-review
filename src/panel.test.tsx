@@ -13,7 +13,8 @@ const ready: PanelState = {
     phase: 'idle',
     findings: [
       { id: 'F1', severity: 'bug', title: 'Retries forever', detail: '', file: 'a.ts', line: 3, status: 'open' },
-      { id: 'F2', severity: 'info', title: 'Renamed helper', detail: '', file: 'b.ts', status: 'open' }
+      { id: 'F2', severity: 'info', title: 'Renamed helper', detail: '', file: 'b.ts', status: 'open' },
+      { id: 'F3', severity: 'warning', title: 'Reviewer thread', detail: '', file: 'c.ts', status: 'open', source: 'pr', author: 'alice' }
     ]
   }
 }
@@ -28,8 +29,8 @@ test('lists open findings and sends the fixable ones to an agent', async () => {
     }
   })
   const view = await mount(panel, { host })
-  // The info finding is a note: not counted as open, not listed, not sent to the agent.
-  assert.equal(view.find({ role: 'status' })?.text, '1 open')
+  // The pull-request thread is open but not a note; only the info finding is a note.
+  assert.equal(view.find({ role: 'status' })?.text, '2 open')
   assert.ok(JSON.stringify(view.tree()).includes('Retries forever'))
   assert.equal(JSON.stringify(view.tree()).includes('Renamed helper'), false)
   assert.ok(JSON.stringify(view.tree()).includes('1 note in the review'))
@@ -84,7 +85,7 @@ test('incomplete coverage is not hidden behind a clear review', async () => {
       summary: 'Adds a retry.',
       phase: 'idle',
       findings: [],
-      coverage: { files: 2, hunks: 4, promptHunks: 2, deferredHunks: 2, excludedFiles: 0, largeFiles: 0, changedLines: 50, modelGroupedHunks: 4 }
+      coverage: { files: 2, hunks: 4, promptHunks: 2, deferredHunks: 2, excludedFiles: 0, largeFiles: 0, unreviewedFiles: 0, modeChanges: 0, changedLines: 50, modelGroupedHunks: 4 }
     }
   }
   const host = mockHost({
@@ -159,5 +160,19 @@ test('hides the dynamic picker on older hosts', async () => {
   })
   await view.settled()
   assert.equal(view.find({ type: 'Collapsible', text: /Agent preferences/ }), null)
+  await view.unmount()
+})
+
+test('warns when the reviewer can read outside the workspace and when the review file was rejected', async () => {
+  const rejected: PanelState = { ...ready, review: { ...ready.review!, reviewRejected: 'The review file failed its integrity check.' } }
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { reviewerAgent: 'terminal:Devin' },
+      requests: { 'review.state': () => rejected, 'review.agentOptions': { supported: false, agents: [], models: {} } }
+    })
+  })
+  await view.settled()
+  assert.ok(view.find({ type: 'Callout', text: /outside the workspace/ }))
+  assert.ok(view.find({ type: 'Callout', text: /integrity check/ }))
   await view.unmount()
 })

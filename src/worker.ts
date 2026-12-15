@@ -1,17 +1,19 @@
 // The plugin's worker: reviews a workspace's diff with a read-only agent, keeps the result in a
 // file the review tab shows, sends findings to an agent to fix, and re-checks when it is done.
 // The review file is the only state, so a worker restart loses nothing but a review in flight.
-import { createHash } from 'node:crypto'
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
+import { canonicalJson, integrityStorageKey } from './integrity'
 import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
 import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
 import { askReviewer } from './reviewer'
 import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
 import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
+import { rejectWorkspaceLinks } from './workspace-paths'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
 
 type Workspace = { id: string; name: string; path: string }
@@ -22,10 +24,36 @@ const verifying = new Map<string, Promise<void>>()
 /** Workspaces where a review or a fix is starting: taken before the first await, so two presses
  *  (a double click, or the panel and the tab) never start two reviewers or two fixing agents. */
 const starting = new Set<string>()
+/** Read-modify-write chains of each workspace's review file, so a slow launch or forge read cannot
+ *  let one caller overwrite another caller's already-saved change. */
+const mutating = new Map<string, Promise<void>>()
+
+async function chained<T>(locks: Map<string, Promise<void>>, key: string, change: () => Promise<T>): Promise<T> {
+  const before = locks.get(key) ?? Promise.resolve()
+  const now = before.then(change)
+  const kept = now.then(
+    () => undefined,
+    () => undefined
+  )
+  locks.set(key, kept)
+  try {
+    return await now
+  } finally {
+    if (locks.get(key) === kept) locks.delete(key)
+  }
+}
+
+async function serialized<T>(ws: Workspace, change: () => Promise<T>): Promise<T> {
+  return chained(mutating, ws.id, change)
+}
+
+/** Dismissal memory is shared by every worktree of one repository, so it has its own key-based chain. */
+const memoryMutating = new Map<string, Promise<void>>()
+
 /** For tests: resolves once no review is starting or in flight. */
 export async function settled(): Promise<void> {
-  while (running.size > 0 || starting.size > 0) {
-    await Promise.all(running.values())
+  while (running.size > 0 || starting.size > 0 || mutating.size > 0 || verifying.size > 0) {
+    await Promise.all([...running.values(), ...mutating.values(), ...verifying.values()])
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
@@ -34,6 +62,19 @@ export async function settled(): Promise<void> {
 export const timing = { settleMs: 15_000 }
 /** The pending re-check of each workspace whose fixing agent just went done. */
 const settling = new Map<string, ReturnType<typeof setTimeout>>()
+/** The latest agent status report the worker has begun handling, by workspace and terminal.
+ *  Orca can report a fast-finishing agent before the launch answer reaches us; keeping the order
+ *  of those reports closes the gap between saving a fix and latching the agent as working. */
+const latestAgentReports = new Map<string, { state: 'working' | 'blocked' | 'waiting' | 'done' }>()
+const agentReportKey = (workspaceId: string, terminalId: string): string => `${workspaceId}\0${terminalId}`
+const rememberAgentReport = (key: string, state: 'working' | 'blocked' | 'waiting' | 'done'): void => {
+  latestAgentReports.delete(key)
+  latestAgentReports.set(key, { state })
+  // Terminal ids are unique, so this is only a bound for events that never belong to a review fix.
+  if (latestAgentReports.size > 200) latestAgentReports.delete(latestAgentReports.keys().next().value as string)
+}
+/** One pull/merge-request submission at a time in a workspace: posting is slow and not atomic. */
+const submitting = new Set<string>()
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -73,18 +114,145 @@ async function workspaceOf(orca: OrcaWorkerApi, id?: string): Promise<Workspace>
   return { id: ws.id, name: ws.name, path: ws.path }
 }
 
-async function load(ws: Workspace): Promise<Review | null> {
-  try {
-    const review = JSON.parse(await readFile(join(ws.path, REVIEW_FILE), 'utf8')) as Review
-    const whole =
-      review?.schema === SCHEMA &&
-      review.workspaceId === ws.id &&
-      [review.files, review.hunks, review.groups, review.findings].every(Array.isArray)
-    return whole ? review : null
-  } catch {
-    return null
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isStr = (v: unknown): v is string => typeof v === 'string'
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean'
+const optStr = (v: unknown): boolean => v === undefined || isStr(v)
+const optNum = (v: unknown): boolean => v === undefined || isNum(v)
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr)
+const oneOf = <T extends string>(v: unknown, values: readonly T[]): v is T => typeof v === 'string' && (values as readonly string[]).includes(v)
+
+/** Deep enough that a malformed file cannot smuggle a wrong-shaped value into a later prompt or post. */
+function validReview(review: unknown, ws: Workspace): review is Review {
+  if (!isObj(review) || review.schema !== SCHEMA || review.workspaceId !== ws.id) return false
+  if (![review.branch, review.base, review.baseSha, review.headSha, review.summary].every(isStr)) return false
+  if (!isBool(review.dirty) || !oneOf(review.state, ['reviewing', 'ready', 'error'] as const)) return false
+  if (![review.startedAt, review.round, review.nextFinding].every(isNum) || !Number.isInteger(review.round) || (review.round as number) < 1) return false
+  if (![review.files, review.hunks, review.groups, review.findings].every(Array.isArray)) return false
+  const files = review.files as unknown[]
+  const hunks = review.hunks as unknown[]
+  const groups = review.groups as unknown[]
+  const findings = review.findings as unknown[]
+  if (!optStr(review.headNow) || !optStr(review.error) || !optNum(review.finishedAt)) return false
+  for (const f of files) {
+    if (!isObj(f) || !isStr(f.path) || !oneOf(f.status, ['added', 'deleted', 'modified', 'renamed'] as const)) return false
+    if (!isNum(f.adds) || !isNum(f.dels) || !strings(f.hunks) || !optStr(f.from) || !optStr(f.unreviewed)) return false
+    if (f.skipped !== undefined && !oneOf(f.skipped, ['binary', 'lockfile', 'large', 'unreviewed'] as const)) return false
+    if (f.modeChange !== undefined && (!isObj(f.modeChange) || !isStr(f.modeChange.from) || !isStr(f.modeChange.to))) return false
+  }
+  for (const h of hunks)
+    if (!isObj(h) || !isStr(h.id) || !isStr(h.file) || !isNum(h.oldStart) || !isNum(h.newStart) || !strings(h.lines)) return false
+  for (const g of groups)
+    if (!isObj(g) || !isStr(g.title) || !isStr(g.explanation) || !strings(g.hunks)) return false
+  for (const f of findings) {
+    if (!isObj(f) || !isStr(f.id) || !oneOf(f.severity, ['bug', 'warning', 'info'] as const)) return false
+    if (!isStr(f.title) || !isStr(f.detail) || !isStr(f.file) || !oneOf(f.status, ['open', 'fixing', 'fixed', 'dismissed'] as const)) return false
+    if (!optStr(f.suggestion) || !optStr(f.note) || !optStr(f.author) || !optStr(f.url)) return false
+    if (f.line !== undefined && (!isNum(f.line) || !Number.isInteger(f.line) || f.line < 1)) return false
+    if (f.source !== undefined && !oneOf(f.source, ['you', 'pr'] as const)) return false
+    if (f.posted !== undefined && !isBool(f.posted)) return false
+  }
+  if (review.pr !== undefined) {
+    const pr = review.pr
+    if (!isObj(pr) || !isNum(pr.number) || !isStr(pr.title) || !isStr(pr.url) || !oneOf(pr.state, ['open', 'draft', 'merged', 'closed'] as const)) return false
+    if (!isStr(pr.author) || !isStr(pr.base) || !isStr(pr.headSha) || !oneOf(pr.decision, ['approved', 'changes_requested', 'review_required', ''] as const)) return false
+    if (!isObj(pr.checks) || ![pr.checks.passing, pr.checks.failing, pr.checks.pending].every(isNum) || !isBool(pr.mine)) return false
+    if (pr.gitlab !== undefined && (!isObj(pr.gitlab) || !isStr(pr.gitlab.base) || !isStr(pr.gitlab.start))) return false
+  }
+  if (review.risk !== undefined) {
+    const risk = review.risk
+    if (!isObj(risk) || !oneOf(risk.level, ['low', 'medium', 'high', 'critical'] as const) || !isStr(risk.explanation)) return false
+  }
+  if (review.coverage !== undefined) {
+    const c = review.coverage
+    if (!isObj(c) || ![c.files, c.hunks, c.promptHunks, c.deferredHunks, c.excludedFiles, c.largeFiles, c.unreviewedFiles, c.modeChanges, c.changedLines].every(isNum)) return false
+    if (!optNum(c.modelGroupedHunks)) return false
+  }
+  if (review.verificationPlan !== undefined) {
+    if (!Array.isArray(review.verificationPlan)) return false
+    for (const step of review.verificationPlan as unknown[])
+      if (!isObj(step) || !isStr(step.title) || !isStr(step.why) || !optStr(step.command)) return false
+  }
+  if (review.verification !== undefined) {
+    const v = review.verification
+    if (!isObj(v) || !isNum(v.round) || !isStr(v.command) || !oneOf(v.status, ['running', 'passed', 'failed', 'error'] as const) || !isNum(v.startedAt)) return false
+    if (!optNum(v.finishedAt) || !optNum(v.durationMs) || !optNum(v.exitCode) || !optStr(v.output) || !optStr(v.error)) return false
+  }
+  if (review.fix !== undefined) {
+    const fix = review.fix
+    if (!isObj(fix) || !isStr(fix.terminalId) || !strings(fix.ids) || !isNum(fix.round) || !isBool(fix.working) || !optNum(fix.startedAt)) return false
+  }
+  return true
+}
+
+type StoredReview = Review & { integrity?: string }
+
+/** A review file exists but cannot be trusted: its callers tell the person instead of treating it as "no review". */
+export class ReviewRejected extends Error {
+  /** False when the failure may be transient (a read error), so replacing the file could lose a good review. */
+  constructor(text: string, readonly replaceable = true) {
+    super(text)
   }
 }
+
+async function integritySecret(orca: OrcaWorkerApi, ws: Workspace, create: boolean): Promise<string | null> {
+  const key = integrityStorageKey(ws.id)
+  // A failed read is an error, not "no key": creating then would overwrite the real key and invalidate every signed review.
+  const answer = await orca.host.call('storage.get', { key })
+  if (typeof answer?.value === 'string' && /^[0-9a-f]{64}$/.test(answer.value)) return answer.value
+  // A stored value of another shape is damage to keep, not an absence to fill.
+  if (!create || (answer?.value !== undefined && answer.value !== null)) return null
+  const secret = randomBytes(32).toString('hex')
+  await orca.host.call('storage.set', { key, value: secret })
+  return secret
+}
+
+// The key is the 32 bytes the hex secret encodes: the editor tab decodes it the same way.
+export const signatureOf = (review: Review, secret: string): string =>
+  createHmac('sha256', Buffer.from(secret, 'hex')).update(canonicalJson(review)).digest('hex')
+
+const sameTag = (a: string, b: string): boolean => {
+  const x = Buffer.from(a)
+  const y = Buffer.from(b)
+  return x.length === y.length && timingSafeEqual(x, y)
+}
+
+const REJECTED = 'It was left as it is: choose Review again to replace it with a new review.'
+
+/** The saved review, or null when there is none. A file that exists but fails any check throws ReviewRejected. */
+async function load(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> {
+  let text: string
+  try {
+    text = await readFile(join(ws.path, REVIEW_FILE), 'utf8')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw new ReviewRejected(`The review file could not be read (${message(e)}); it was left as it is.`, false)
+  }
+  let stored: StoredReview
+  try {
+    stored = JSON.parse(text) as StoredReview
+  } catch {
+    throw new ReviewRejected(`The review file is not valid JSON. ${REJECTED}`)
+  }
+  const secret = await integritySecret(orca, ws, false).catch((e: unknown) => {
+    throw new ReviewRejected(`The review key could not be read (${message(e)}); the review was not changed.`, false)
+  })
+  if (!secret) throw new ReviewRejected(`The key that signs this workspace's review is missing. ${REJECTED}`)
+  if (typeof stored?.integrity !== 'string') throw new ReviewRejected(`The review file is unsigned. ${REJECTED}`)
+  const { integrity, ...unsigned } = stored
+  if (!sameTag(integrity, signatureOf(unsigned as Review, secret))) throw new ReviewRejected(`The review file failed its integrity check (edited or corrupt). ${REJECTED}`)
+  if (!validReview(unsigned, ws)) throw new ReviewRejected(`The review file does not match this plugin's format. ${REJECTED}`)
+  return unsigned
+}
+
+/** For an explicit new review only: an untrusted file is replaced, and nothing in it is carried over. */
+const loadOrDiscard = (orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> =>
+  load(orca, ws).catch((e: unknown) => {
+    if (!(e instanceof ReviewRejected) || !e.replaceable) throw e
+    orca.log(`review in ${ws.name}: replacing an untrusted review file: ${e.message}`)
+    return null
+  })
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
 
@@ -111,26 +279,39 @@ function memoryValue(raw: unknown): DismissedPattern[] {
     .slice(0, 50)
 }
 
-async function loadMemory(orca: OrcaWorkerApi, ws: Workspace): Promise<DismissedPattern[]> {
-  const key = await memoryKey(ws)
-  const answer = await orca.host.call('storage.get', { key }).catch(() => null)
+async function loadMemory(orca: OrcaWorkerApi, ws: Workspace, key?: string): Promise<DismissedPattern[]> {
+  const storageKey = key ?? (await memoryKey(ws))
+  const answer = await orca.host.call('storage.get', { key: storageKey }).catch(() => null)
   return memoryValue(answer?.value)
 }
 
-async function saveMemory(orca: OrcaWorkerApi, ws: Workspace, memory: readonly DismissedPattern[]): Promise<void> {
-  await orca.host.call('storage.set', { key: await memoryKey(ws), value: [...memory] })
+async function saveMemory(orca: OrcaWorkerApi, ws: Workspace, memory: readonly DismissedPattern[], key?: string): Promise<void> {
+  await orca.host.call('storage.set', { key: key ?? (await memoryKey(ws)), value: [...memory] })
 }
 
 async function save(orca: OrcaWorkerApi, ws: Workspace, review: Review): Promise<void> {
   // A link at any of these would have the worker write outside the workspace.
-  for (const part of ['.orca', REVIEW_DIR, REVIEW_FILE]) {
-    const stat = await lstat(join(ws.path, part)).catch(() => null)
-    if (stat?.isSymbolicLink()) throw new Error(`${part} in this workspace is a link: remove it first`)
-  }
+  await rejectWorkspaceLinks(ws.path, ['.orca', REVIEW_DIR, REVIEW_FILE])
+  const secret = await integritySecret(orca, ws, true)
+  if (!secret) throw new Error('The review state key is unavailable')
+  const stored: StoredReview = { ...review, integrity: signatureOf(review, secret) }
   await mkdir(join(ws.path, REVIEW_DIR), { recursive: true })
-  await writeFile(join(ws.path, REVIEW_FILE), `${JSON.stringify(review)}\n`)
+  // The directories could have been swapped for links between the check above and now.
+  await rejectWorkspaceLinks(ws.path, ['.orca', REVIEW_DIR])
+  const real = await realpath(ws.path)
+  const inside = await realpath(join(ws.path, REVIEW_DIR))
+  if (!inside.startsWith(real + sep)) throw new Error(`${REVIEW_DIR} in this workspace resolves outside it: remove it first`)
+  // Write a sibling and rename it over the review: a crash can lose this update, not leave half a file.
+  const tmp = join(ws.path, REVIEW_DIR, `.review.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
+  try {
+    await writeFile(tmp, `${JSON.stringify(stored)}\n`, { flag: 'wx' })
+    await rename(tmp, join(ws.path, REVIEW_FILE))
+  } catch (e) {
+    await unlink(tmp).catch(() => undefined)
+    throw e
+  }
   orca.panels.post('review.changed', { workspaceId: ws.id })
-  void showStatus(orca)
+  void showStatus(orca).catch(() => undefined)
 }
 
 const openTab = (orca: OrcaWorkerApi, ws: Workspace) =>
@@ -156,18 +337,23 @@ async function runVerification(orca: OrcaWorkerApi, ws: Workspace, run: Verifica
   } catch (e) {
     next = { ...run, status: 'error', finishedAt: Date.now(), durationMs: Date.now() - started, error: message(e) }
   }
-  const now = await load(ws)
-  // A newer review or replacement run owns the file now.
-  if (now?.round !== run.round || now.verification?.startedAt !== run.startedAt || now.verification.command !== run.command) return
-  await save(orca, ws, { ...now, verification: next })
+  await serialized(ws, async () => {
+    const now = await load(orca, ws)
+    // A newer review or replacement run owns the file now.
+    if (now?.round !== run.round || now.verification?.startedAt !== run.startedAt || now.verification.command !== run.command) return
+    await save(orca, ws, { ...now, verification: next })
+  })
 }
 
 async function showStatus(orca: OrcaWorkerApi): Promise<void> {
   const ws = await workspaceOf(orca).catch(() => null)
-  const review = ws && (await load(ws))
+  let rejected = false
+  const review = ws && (await load(orca, ws).catch(() => ((rejected = true), null)))
   const c = counts(review?.findings ?? [])
   const gaps = coverageGaps(review?.coverage)
-  const bar = !review
+  const bar = rejected
+    ? ({ text: 'Review file rejected', tone: 'danger' } as const)
+    : !review
     ? ({ text: 'Review', tone: 'neutral' } as const)
     : review.state === 'reviewing'
       ? ({ text: 'Reviewing', tone: 'accent' } as const)
@@ -200,19 +386,22 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
   starting.add(ws.id)
   try {
     // A fresh review would drop the fix state and read half-edited code: the re-check runs when the agent is done.
-    if (fixRound === 0 && (await load(ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
+    if (fixRound === 0 && (await loadOrDiscard(orca, ws))?.fix) throw new Error('An agent is fixing findings here: review again when it is done')
     await start(orca, ws, fixRound)
   } catch (e) {
     // A re-check that never started cleared nothing: give the fix's findings back, or they stay
     // "fixing" and every later fix is refused.
-    const now = fixRound > 0 ? await load(ws) : null
-    if (now?.fix)
-      await save(orca, ws, {
-        ...now,
-        state: 'error',
-        error: message(e),
-        fix: undefined,
-        findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
+    if (fixRound > 0)
+      await serialized(ws, async () => {
+        const now = await load(orca, ws)
+        if (now?.fix)
+          await save(orca, ws, {
+            ...now,
+            state: 'error',
+            error: message(e),
+            fix: undefined,
+            findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
+          })
       })
     throw e
   } finally {
@@ -222,46 +411,53 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
 
 async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Promise<void> {
   const settings = await readSettings(orca)
-  const previous = await load(ws)
   const verifyCommand = settings.verifyCommand
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
-  const { files, hunks } = parseDiff(diff.patch)
+  const parsed = parseDiff(diff.patch)
+  const files = [...parsed.files, ...diff.excluded]
+  const hunks = parsed.hunks
   if (files.length === 0) throw new Error(`No changes against ${diff.base}`)
-  // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
-  const carried = previous?.branch === diff.branch ? previous : null
-  const round = (carried?.round ?? 0) + 1
-  const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined)
-  const fresh: Review = {
-    schema: SCHEMA,
-    workspaceId: ws.id,
-    branch: diff.branch,
-    base: diff.base,
-    baseSha: diff.baseSha,
-    headSha: diff.headSha,
-    dirty: diff.dirty,
-    headNow: diff.headSha,
-    // A failed read (offline, signed out) keeps the pull request already known.
-    ...(found ? { pr: found.pr } : carried?.pr ? { pr: carried.pr } : {}),
-    state: 'reviewing',
-    startedAt: Date.now(),
-    round,
-    summary: '',
-    files,
-    hunks,
-    groups: [],
-    findings: carried?.findings ?? [],
-    coverage,
-    ...(verifyCommand
-      ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now() } }
-      : {}),
-    nextFinding: carried?.nextFinding ?? 1
-  }
-  // Only threads that were read: a failed read must not pass for "all resolved".
-  const started = found?.threads ? mergeThreads(fresh, found.threads) : fresh
   await hideReviewDir(ws.path).catch((e: unknown) => orca.log(`git exclude: ${message(e)}`))
-  await save(orca, ws, started)
+  // The diff reads can be slow. Load and replace the prior review only inside the workspace's
+  // mutation chain, so a refresh or comment saved meanwhile cannot overwrite this new review or be lost by it.
+  const { started, carried } = await serialized(ws, async () => {
+    const previous = await (fixRound === 0 ? loadOrDiscard(orca, ws) : load(orca, ws))
+    // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
+    const carried = previous?.branch === diff.branch ? previous : null
+    const round = (carried?.round ?? 0) + 1
+    const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined)
+    const fresh: Review = {
+      schema: SCHEMA,
+      workspaceId: ws.id,
+      branch: diff.branch,
+      base: diff.base,
+      baseSha: diff.baseSha,
+      headSha: diff.headSha,
+      dirty: diff.dirty,
+      headNow: diff.headSha,
+      // A failed read (offline, signed out) keeps the pull request already known.
+      ...(found ? { pr: found.pr } : carried?.pr ? { pr: carried.pr } : {}),
+      state: 'reviewing',
+      startedAt: Date.now(),
+      round,
+      summary: '',
+      files,
+      hunks,
+      groups: [],
+      findings: carried?.findings ?? [],
+      coverage,
+      ...(verifyCommand
+        ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now() } }
+        : {}),
+      nextFinding: carried?.nextFinding ?? 1
+    }
+    // Only threads that were read: a failed read must not pass for "all resolved".
+    const started = found?.threads ? mergeThreads(fresh, found.threads) : fresh
+    await save(orca, ws, started)
+    return { started, carried }
+  })
   if (started.verification) {
     const verification = runVerification(orca, ws, started.verification).catch((e: unknown) =>
       orca.log(`verification in ${ws.name}: ${message(e)}`)
@@ -279,17 +475,17 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const instructions = [settings.extraInstructions, repoInstructions].filter(Boolean).join('\n\n')
 
   const job = async (): Promise<void> => {
-    let done: Review
+    // Narrowed only for the re-check after a fix, and only if the last review finished:
+    // "Review again" and a retry after a failure read the whole change.
+    const prompt = reviewPrompt(
+      started,
+      instructions,
+      fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
+      memory
+    )
+    const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
+    let outcome: { reply: string } | { error: string }
     try {
-      // Narrowed only for the re-check after a fix, and only if the last review finished:
-      // "Review again" and a retry after a failure read the whole change.
-      const prompt = reviewPrompt(
-        started,
-        instructions,
-        fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
-        memory
-      )
-      const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
       // An unsandboxed agent must not read code someone else wrote to steer it.
       if (terminalAgent && !started.pr && !(await branchHasNoPr(ws.path)))
         throw new Error(
@@ -305,16 +501,33 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
             effort: settings.reviewerEffort
           })
         : await askReviewer(ws.path, prompt, settings.model, settings.reviewerAgent)
-      // Read again: a finding may have been dismissed while the reviewer worked.
-      done = { ...applyReply((await load(ws)) ?? started, reply), state: 'ready' }
+      outcome = { reply }
     } catch (e) {
-      const now = (await load(ws)) ?? started
-      // The diff still shows. Findings an agent was fixing go back to open for the next review.
-      const findings = now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
-      done = { ...now, state: 'error', error: message(e), findings }
+      outcome = { error: message(e) }
     }
-    done.finishedAt = Date.now()
-    await save(orca, ws, done)
+    // The reviewer can be slow. Apply its answer to the latest saved review inside the workspace's
+    // mutation chain: a dismissal, comment or verification result saved meanwhile is preserved.
+    const done = await serialized(ws, async () => {
+      const now = (await load(orca, ws)) ?? started
+      const failedReview = (error: string): Review => ({
+        ...now,
+        state: 'error',
+        error,
+        // The diff still shows. Findings an agent was fixing go back to open for the next review.
+        findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
+      })
+      let next: Review
+      if ('reply' in outcome) {
+        try {
+          next = { ...applyReply(now, outcome.reply), state: 'ready' as const }
+        } catch (e) {
+          next = failedReview(message(e))
+        }
+      } else next = failedReview(outcome.error)
+      next.finishedAt = Date.now()
+      await save(orca, ws, next)
+      return next
+    })
     const c = counts(done.findings)
     const body =
       done.state === 'error'
@@ -329,7 +542,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     // Objective proof lands before the next agent run, but a slow command must not keep this review busy.
     if (done.state === 'ready' && fixRound > 0 && fixRound < settings.fixRounds) {
       const continueFix = async (): Promise<void> => {
-        const latest = await load(ws)
+        const latest = await load(orca, ws)
         if (!latest || latest.round !== done.round || latest.state !== 'ready' || latest.fix) return
         if (fixTargets(latest).length > 0) await fix(orca, ws, undefined, fixRound + 1)
       }
@@ -372,7 +585,7 @@ const LAUNCH_MODEL_ENV: Record<string, string> = {
 }
 
 /** The model environment for the agent launch in flight; null when there is none. */
-let launchModel: { agent: string; env: Record<string, string> } | null = null
+let launchModel: { agent: string; workspaceId: string; env: Record<string, string> } | null = null
 
 /**
  * Starts the agent from Settings in a workspace. Newer Orcas carry model/effort directly;
@@ -388,7 +601,7 @@ function launchAgent(orca: OrcaWorkerApi, ws: Workspace, prompt: string): Promis
     const hostPreferences = hasAgentLaunchCatalog(orca)
     launchModel =
       !hostPreferences && variable && /^[\w.:[\]-]+$/.test(fixModel)
-        ? { agent, env: { [variable]: fixModel } }
+        ? { agent, workspaceId: ws.id, env: { [variable]: fixModel } }
         : null
     try {
       return await launchAgentWithPreferences(orca, {
@@ -413,26 +626,95 @@ async function launchFix(
   ids: readonly string[] | undefined,
   round: number
 ): Promise<{ terminalId: string }> {
-  const review = await load(ws)
+  const review = await load(orca, ws)
   if (!review || review.state !== 'ready') throw new Error('Review this workspace first')
   if (review.fix) throw new Error('An agent is already fixing findings here: review again when it is done')
   const targets = fixTargets(review, ids)
   if (targets.length === 0) throw new Error('No open findings to fix')
   const { terminalId } = await launchAgent(orca, ws, fixPrompt(review, targets))
+  if (!terminalId) throw new Error('Orca did not name the agent terminal it launched')
   const fixing = new Set(targets.map((f) => f.id))
-  await save(orca, ws, {
-    ...review,
-    findings: review.findings.map((f) => (fixing.has(f.id) ? { ...f, status: 'fixing' } : f)),
-    fix: { terminalId, ids: [...fixing], round, working: false, startedAt: Date.now() }
-  })
-  // The agent may have reported 'working' before the save above, when the status handler ignored it: catch up.
+  // The launch may have been slow. Mark the findings on the latest review, not the pre-launch copy:
+  // a dismissal, comment, verification result or pull-request refresh saved meanwhile must survive.
+  try {
+    await serialized(ws, async () => {
+      const now = await load(orca, ws)
+      if (!now) throw new Error('The review file disappeared while the agent launched')
+      await save(orca, ws, {
+        ...now,
+        findings: now.findings.map((f) => (fixing.has(f.id) ? { ...f, status: 'fixing' } : f)),
+        fix: { terminalId, ids: [...fixing], round, working: false, startedAt: Date.now() }
+      })
+    })
+  } catch (e) {
+    // The agent is running but not tracked: close it rather than leave an untracked agent editing the workspace.
+    await orca.host.call('terminal.close', { terminalId }).catch((err: unknown) => orca.log(`close untracked fixing terminal: ${message(err)}`))
+    throw e
+  }
+  // The agent may have reported a state before the save above, when the status handler ignored it: catch up.
   const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
-  if (agents.find((a) => a.terminalId === terminalId)?.state === 'working') {
-    const now = await load(ws)
-    if (now?.fix?.terminalId === terminalId && !now.fix.working)
-      await save(orca, ws, { ...now, fix: { ...now.fix, working: true } })
+  const agent = agents.find((a) => a.terminalId === terminalId)
+  if (!agent || agent.state === 'done') {
+    // A CLI that fails immediately can be done before it ever reports working. Do not leave the
+    // workspace with a permanent fix record: re-check once it has stayed done for the usual delay.
+    settle(orca, ws, terminalId)
+  } else {
+    await serialized(ws, async () => {
+      const now = await load(orca, ws)
+      if (now?.fix?.terminalId === terminalId && !now.fix.working)
+        await save(orca, ws, { ...now, fix: { ...now.fix, working: true } })
+    })
+    // A done that arrived before that latch still counts. One that arrives after it reaches the
+    // status handler with working already true, so either side of this interleaving is covered.
+    if (latestAgentReports.get(agentReportKey(ws.id, terminalId))?.state === 'done') settle(orca, ws, terminalId)
   }
   return { terminalId }
+}
+
+function settle(orca: OrcaWorkerApi, ws: Workspace, terminalId: string): void {
+  clearTimeout(settling.get(ws.id))
+  const timer = setTimeout(() => {
+    if (settling.get(ws.id) === timer) settling.delete(ws.id)
+    void recheck(orca, ws, terminalId).catch((err: unknown) => orca.log(`re-check: ${message(err)}`))
+  }, timing.settleMs)
+  settling.set(ws.id, timer)
+}
+
+async function recheck(orca: OrcaWorkerApi, ws: Workspace, terminalId: string): Promise<void> {
+  const fix = (await load(orca, ws))?.fix
+  const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
+  const agent = agents.find((a) => a.terminalId === terminalId)
+  // A closed terminal is as done as an idle one.
+  if (fix?.terminalId === terminalId && (!agent || agent.state === 'done')) await run(orca, ws, fix.round)
+}
+
+
+/** Restarts the recovery of a fix after the worker itself restarted, even when its agent never
+ *  reported working before that restart. */
+async function recoverFix(orca: OrcaWorkerApi, ws: Workspace, review: Review): Promise<void> {
+  const fix = review.fix
+  if (!fix) return
+  if (fix.working) {
+    settle(orca, ws, fix.terminalId)
+    return
+  }
+  const poll = async () => (await orca.host.call('agents.list', { workspaceId: ws.id })).agents.find((a) => a.terminalId === fix.terminalId)
+  let agent = await poll()
+  // Right after a restart agents.list may not be populated yet: absent once is not proof the agent is gone.
+  if (!agent) {
+    await new Promise((r) => setTimeout(r, Math.min(timing.settleMs, 2000)))
+    agent = await poll()
+  }
+  if (!agent || agent.state === 'done') {
+    settle(orca, ws, fix.terminalId)
+    return
+  }
+  await serialized(ws, async () => {
+    const now = await load(orca, ws)
+    const current = now?.fix
+    if (now && current && current.terminalId === fix.terminalId && !current.working)
+      await save(orca, ws, { ...now, fix: { ...current, working: true } })
+  })
 }
 
 /**
@@ -441,21 +723,25 @@ async function launchFix(
  */
 async function syncPr(orca: OrcaWorkerApi, ws: Workspace): Promise<Review | null> {
   const [found, headNow] = await Promise.all([loadPr(ws.path), headOf(ws.path).catch(() => undefined)])
-  // Read after the slow calls: only these fields are replaced, whatever else was saved meanwhile.
-  const review = await load(ws)
-  if (!review) return null
-  // A failed read (offline, signed out) keeps the pull request and the threads already known.
-  const seen = found ? { ...review, pr: found.pr } : review
-  // A running review saves from its own copy: threads merged now could be overwritten and their ids reused.
-  const next = found?.threads && review.state !== 'reviewing' ? mergeThreads(seen, found.threads) : seen
-  const now = { ...next, ...(headNow ? { headNow } : {}) }
-  if (JSON.stringify(now) !== JSON.stringify(review)) await save(orca, ws, now)
-  return now
+  // Read after the slow calls, inside the mutation chain: only these fields are replaced,
+  // whatever else was saved meanwhile.
+  return serialized(ws, async () => {
+    const review = await load(orca, ws)
+    if (!review) return null
+    // A failed read (offline, signed out) keeps the pull request and the threads already known.
+    const seen = found ? { ...review, pr: found.pr } : review
+    // The reviewer's answer is applied to the latest saved review, so threads can merge even while
+    // it is running: whichever write lands first is the input to the other.
+    const next = found?.threads ? mergeThreads(seen, found.threads) : seen
+    const now = { ...next, ...(headNow ? { headNow } : {}) }
+    if (JSON.stringify(now) !== JSON.stringify(review)) await save(orca, ws, now)
+    return now
+  })
 }
 
 async function reviewOf(orca: OrcaWorkerApi, workspaceId: string): Promise<{ ws: Workspace; review: Review }> {
   const ws = await workspaceOf(orca, workspaceId)
-  const review = await load(ws)
+  const review = await load(orca, ws)
   if (!review) throw new Error('This workspace has no review')
   return { ws, review }
 }
@@ -465,7 +751,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const open = async (workspaceId?: string): Promise<Workspace> => {
     const ws = await workspaceOf(orca, workspaceId)
-    if (!(await load(ws))) await run(orca, ws)
+    if (!(await load(orca, ws))) await run(orca, ws)
     await openTab(orca, ws)
     return ws
   }
@@ -487,6 +773,34 @@ export default function activate(orca: OrcaWorkerApi): void {
   handle('review.fix', async ({ workspaceId, ids }) =>
     fix(orca, await workspaceOf(orca, workspaceId), ids, 1)
   )
+  handle('review.cancelFix', async ({ workspaceId }) => {
+    const ws = await workspaceOf(orca, workspaceId)
+    const review = await load(orca, ws)
+    const fix = review?.fix
+    if (!fix) throw new Error('No agent is fixing findings here')
+    // A terminal that will not close may still be editing: keep the fix tracked and say so.
+    await orca.host.call('terminal.close', { terminalId: fix.terminalId }).catch(async (e: unknown) => {
+      orca.log(`close fixing terminal: ${message(e)}`)
+      // Already gone is as good as closed.
+      const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id }).catch(() => ({ agents: [{ terminalId: fix.terminalId }] }))
+      if (!agents.some((a) => a.terminalId === fix.terminalId)) return
+      throw new Error(`The fixing agent's terminal could not be closed (${message(e)}). Close it yourself, then cancel again.`)
+    })
+    clearTimeout(settling.get(ws.id))
+    settling.delete(ws.id)
+    latestAgentReports.delete(agentReportKey(ws.id, fix.terminalId))
+    await serialized(ws, async () => {
+      const now = await load(orca, ws)
+      if (!now?.fix || now.fix.terminalId !== fix.terminalId) return
+      const ids = new Set(now.fix.ids)
+      await save(orca, ws, {
+        ...now,
+        fix: undefined,
+        findings: now.findings.map((f) => (ids.has(f.id) && f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
+      })
+    })
+    return { ok: true }
+  })
   handle('review.ask', async ({ workspaceId, question, findingId, hunkId }) => {
     const { ws, review } = await reviewOf(orca, workspaceId)
     const asked = String(question ?? '').trim().slice(0, 4000)
@@ -505,12 +819,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { ws, review } = await reviewOf(orca, workspaceId)
     const finding = review.findings.find((f) => f.id === id)
     if (status === 'dismissed' && finding && !finding.source) {
-      const memory = rememberDismissed(await loadMemory(orca, ws), finding)
-      await saveMemory(orca, ws, memory).catch((e: unknown) => orca.log(`review memory: ${message(e)}`))
+      const key = await memoryKey(ws)
+      await chained(memoryMutating, key, async () => {
+        const memory = rememberDismissed(await loadMemory(orca, ws, key), finding)
+        await saveMemory(orca, ws, memory, key)
+      }).catch((e: unknown) => orca.log(`review memory: ${message(e)}`))
     }
-    await save(orca, ws, {
-      ...review,
-      findings: review.findings.map((f) => (f.id === id && f.status !== 'fixing' ? { ...f, status } : f))
+    await serialized(ws, async () => {
+      const now = await load(orca, ws)
+      if (!now) throw new Error('This workspace has no review')
+      await save(orca, ws, {
+        ...now,
+        findings: now.findings.map((f) => (f.id === id && f.status !== 'fixing' ? { ...f, status } : f))
+      })
     })
     return { ok: true }
   })
@@ -534,35 +855,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
   handle('review.comment', async ({ workspaceId, hunkId, line, text }) => {
-    const { ws, review } = await reviewOf(orca, workspaceId)
-    if (review.state === 'reviewing') throw new Error('Wait for the review to finish before commenting')
-    const added = addComment(review, hunkId, line, String(text ?? ''))
-    if (!added) throw new Error('Type a comment on a line the diff shows')
-    await save(orca, ws, added.review)
-    return { id: added.id }
+    const ws = await workspaceOf(orca, workspaceId)
+    return serialized(ws, async () => {
+      const review = await load(orca, ws)
+      if (!review) throw new Error('This workspace has no review')
+      if (review.state === 'reviewing') throw new Error('Wait for the review to finish before commenting')
+      const added = addComment(review, hunkId, line, String(text ?? ''))
+      if (!added) throw new Error('Type a comment on a line the diff shows')
+      await save(orca, ws, added.review)
+      return { id: added.id }
+    })
   })
   handle('review.submit', async ({ workspaceId, event, body, ids }) => {
     if (event !== 'COMMENT' && event !== 'APPROVE' && event !== 'REQUEST_CHANGES') throw new Error('Unknown kind of review')
     const ws = await workspaceOf(orca, workspaceId)
-    // Read again first: whether findings may go on their lines depends on what is pushed right now.
-    const review = await syncPr(orca, ws)
-    const pr = review?.pr
-    if (!review || !pr) throw new Error('This workspace has no pull request on GitHub or merge request on GitLab')
-    if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`The ${prNoun(pr)} ${prRef(pr)} is ${pr.state}`)
-    if (pr.mine && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
-    const chosen = postable(review).filter((f) => Array.isArray(ids) && ids.includes(f.id))
-    const words = String(body ?? '').slice(0, 20_000)
-    const draft = reviewDraft(review, words, chosen)
-    if (event !== 'APPROVE' && !draft.body && draft.comments.length === 0) throw new Error('Write a comment or choose a finding first')
-    const sent = await postReview(ws.path, pr, event, draft)
-    // GitLab takes a review in parts: when a later part failed, only what went is marked as sent.
-    const went = new Set(sent.error ? sent.inline : chosen.map((f) => f.id))
-    const now = (await load(ws)) ?? review
-    await save(orca, ws, { ...now, findings: now.findings.map((f) => (went.has(f.id) ? { ...f, posted: true } : f)) })
-    // The decision and the threads changed: read them back.
-    await syncPr(orca, ws).catch((e: unknown) => orca.log(`${prNoun(pr)}: ${message(e)}`))
-    if (sent.error) throw new Error(sent.error)
-    return { url: sent.url, inline: sent.inline.length }
+    if (submitting.has(ws.id)) throw new Error('A review submission is already in progress here')
+    submitting.add(ws.id)
+    try {
+      // Read again first: whether findings may go on their lines depends on what is pushed right now.
+      const review = await syncPr(orca, ws)
+      const pr = review?.pr
+      if (!review || !pr) throw new Error('This workspace has no pull request on GitHub or merge request on GitLab')
+      if (review.state === 'reviewing') throw new Error('Wait for the review to finish before submitting')
+      if (review.state !== 'ready') throw new Error('Review this workspace again before submitting')
+      if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`The ${prNoun(pr)} ${prRef(pr)} is ${pr.state}`)
+      if (pr.mine && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
+      const chosen = postable(review).filter((f) => Array.isArray(ids) && ids.includes(f.id))
+      const words = String(body ?? '').slice(0, 20_000)
+      const draft = reviewDraft(review, words, chosen)
+      if (event !== 'APPROVE' && !draft.body && draft.comments.length === 0) throw new Error('Write a comment or choose a finding first')
+      const sent = await postReview(ws.path, pr, event, draft)
+      // GitLab takes a review in parts: when a later part failed, only what went is marked as sent.
+      const went = new Set(sent.error ? sent.inline : chosen.map((f) => f.id))
+      await serialized(ws, async () => {
+        const now = await load(orca, ws)
+        if (now) await save(orca, ws, { ...now, findings: now.findings.map((f) => (went.has(f.id) ? { ...f, posted: true } : f)) })
+      })
+      // The decision and the threads changed: read them back.
+      await syncPr(orca, ws).catch((e: unknown) => orca.log(`${prNoun(pr)}: ${message(e)}`))
+      if (sent.error) throw new Error(sent.error)
+      return { url: sent.url, inline: sent.inline.length }
+    } finally {
+      submitting.delete(ws.id)
+    }
   })
   handle('review.agentOptions', async ({ workspaceId, agents: wanted }) => {
     const ws = await workspaceOf(orca, workspaceId)
@@ -580,7 +915,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   handle('review.state', async (): Promise<PanelState> => {
     const ws = await workspaceOf(orca).catch(() => null)
     if (!ws) return { workspace: null, review: null }
-    const r = await load(ws)
+    let rejected: string | undefined
+    const r = await load(orca, ws).catch((e) => {
+      if (!(e instanceof ReviewRejected)) throw e
+      rejected = e.message
+      return null
+    })
+    if (rejected)
+      return {
+        workspace: { id: ws.id, name: ws.name },
+        review: { state: 'error', error: rejected, reviewRejected: rejected, branch: '', base: '', round: 0, summary: '', findings: [], phase: 'idle' }
+      }
     return {
       workspace: { id: ws.id, name: ws.name },
       review: r && {
@@ -611,41 +956,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `An agent is fixing the open findings in ${ws.name}. They are re-checked when it finishes.`
   })
 
-  // Only this plugin's own launches, and only while one is in flight: every other launch passes.
+  // The fallback applies only while a plugin launch is in flight. Orca's hook event has no
+  // launch correlation id, so workspace and agent are the narrowest
+  // available match; a manual launch of the same agent in the same workspace during the launch
+  // itself is indistinguishable on hosts old enough to need this fallback.
   orca.hooks.on('agent.launch.before', (event, next) => {
-    if (launchModel?.agent === event.agent)
+    if (launchModel?.agent === event.agent && launchModel.workspaceId === event.workspaceId)
       return next({ ...event, env: { ...event.env, ...launchModel.env } })
   })
 
   orca.events.on('workspace.changed', () => showStatus(orca))
   orca.events.on('agent.status.changed', async (e) => {
-    if (!e.terminalId || !e.workspaceListId || (e.state !== 'working' && e.state !== 'done')) return
+    if (!e.terminalId || !e.workspaceListId) return
+    const key = agentReportKey(e.workspaceListId, e.terminalId)
+    rememberAgentReport(key, e.state)
     const ws = await workspaceOf(orca, e.workspaceListId).catch(() => null)
-    const review = ws && (await load(ws))
+    const review = ws && (await load(orca, ws).catch(() => null))
     if (!ws || !review?.fix || review.fix.terminalId !== e.terminalId) return
     orca.log(`fixing agent in ${ws.name}: ${e.state}`)
     // Orca reports done for an instant while an agent starts and between its steps, so a done
-    // counts only once the agent has worked, stays done for a while, and Orca still says so.
+    // counts only once the agent has been observed alive, stays done for a while, and Orca still
+    // says so. `working` is that "observed alive" latch: blocked and waiting count too, because
+    // either can be followed directly by done without another working event.
     clearTimeout(settling.get(ws.id))
-    if (e.state === 'working') {
-      if (!review.fix.working) await save(orca, ws, { ...review, fix: { ...review.fix, working: true } })
-    } else if (review.fix.working) settle(ws, e.terminalId)
+    if (e.state !== 'done') {
+      let latched = false
+      await serialized(ws, async () => {
+        const now = await load(orca, ws)
+        const fix = now?.fix
+        if (now && fix && fix.terminalId === e.terminalId && !fix.working) {
+          await save(orca, ws, { ...now, fix: { ...fix, working: true } })
+          latched = true
+        }
+      })
+      // A newer done may have begun while that save was in flight; if the working report itself
+      // is newer, it is the latest report and no re-check is due.
+      if (latched && latestAgentReports.get(key)?.state === 'done') settle(orca, ws, e.terminalId)
+    } else if (review.fix.working) settle(orca, ws, e.terminalId)
   })
-
-  const settle = (ws: Workspace, terminalId: string): void => {
-    settling.set(
-      ws.id,
-      setTimeout(() => void recheck(ws, terminalId).catch((err: unknown) => orca.log(`re-check: ${message(err)}`)), timing.settleMs)
-    )
-  }
-
-  const recheck = async (ws: Workspace, terminalId: string): Promise<void> => {
-    const fix = (await load(ws))?.fix
-    const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
-    const agent = agents.find((a) => a.terminalId === terminalId)
-    // A closed terminal is as done as an idle one.
-    if (fix?.terminalId === terminalId && (!agent || agent.state === 'done')) await run(orca, ws, fix.round)
-  }
 
   // No review survives a worker restart: say so in files a dead run left "reviewing".
   void orca.host
@@ -653,24 +1001,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     .then(async ({ workspaces }) => {
       for (const w of workspaces) {
         const ws = { id: w.id, name: w.name, path: w.path }
-        const r = (!w.hostId || w.hostId === 'local') && !running.has(w.id) ? await load(ws) : null
-        if (r?.state === 'reviewing')
-          await save(orca, ws, {
-            ...r,
-            state: 'error',
-            error: 'The review was interrupted: review again',
-            ...(r.verification?.status === 'running'
-              ? { verification: { ...r.verification, status: 'error' as const, error: 'The verification was interrupted', finishedAt: Date.now() } }
-              : {})
-          })
-        else if (r?.verification?.status === 'running')
-          await save(orca, ws, {
-            ...r,
-            verification: { ...r.verification, status: 'error', error: 'The verification was interrupted', finishedAt: Date.now() }
+        const r = (!w.hostId || w.hostId === 'local') && !running.has(w.id) ? await load(orca, ws).catch((e: unknown) => (orca.log(`review in ${w.name}: ${message(e)}`), null)) : null
+        if (r?.state === 'reviewing' || r?.verification?.status === 'running')
+          await serialized(ws, async () => {
+            const now = await load(orca, ws)
+            if (!now || now.round !== r.round || now.startedAt !== r.startedAt) return
+            const verification =
+              now.verification?.status === 'running'
+                ? { ...now.verification, status: 'error' as const, error: 'The verification was interrupted', finishedAt: Date.now() }
+                : now.verification
+            await save(
+              orca,
+              ws,
+              now.state === 'reviewing'
+                ? {
+                    ...now,
+                    state: 'error',
+                    error: 'The review was interrupted: review again',
+                    ...(verification ? { verification } : {})
+                  }
+                : { ...now, ...(verification ? { verification } : {}) }
+            )
           })
         // The wait for a fixing agent to stay done was in memory too: take it up again, or a fix
         // whose agent finished during the restart stays "fixing" for good.
-        if (r?.fix?.working) settle(ws, r.fix.terminalId)
+        if (r?.fix) await recoverFix(orca, ws, r)
       }
     })
     .catch((e: unknown) => orca.log(`startup: ${message(e)}`))

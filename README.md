@@ -81,21 +81,27 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
 ## How it works
 
 1. The worker runs `git diff` against the merge base with the base branch (the remote's default
-   branch unless you set one) and adds untracked files. Lockfiles, binary files and files with more
-   than 1,500 changed lines are listed but not shown.
+   branch unless you set one) and adds untracked files. Lockfiles, binary files, credential-shaped
+   files and files with more than 1,500 changed lines are listed but not shown. Credential-shaped
+   contents are excluded before the diff is assembled and become explicit coverage gaps; filenames
+   alone are still shown so the reviewer knows that input was withheld.
 2. It asks the reviewer backend you chose in Settings. The direct backends (`claude`, `pi`,
    `opencode`, `agy`/`antigravity`, `devin`) run headless with backend-specific output decoding
-   and read-only restriction. Claude Code is limited to `Read`, `Grep` and `Glob` with no shell,
-   MCP servers, hooks, project settings or saved session. Pi is limited to `read`, `grep`, `find`
-   and `ls` with MCP, extensions, skills, prompt templates, context files and session persistence
-   disabled. OpenCode runs standalone with project configuration disabled and a plugin-owned
-   inline reviewer agent that denies every action except local read, glob, grep and list.
-   Antigravity and Devin run in a temporary linked view of the workspace outside the repository,
-   without root agent configuration, so project hooks and MCP servers are not discovered;
+   and restrictions on mutation. Claude Code runs in its restricted mode and is limited to `Read`
+   and `Glob` with no shell, MCP servers, hooks, project settings or saved session. Pi is limited
+   to `read`, `grep`, `find` and `ls` with MCP, other extensions, skills, prompt templates, context
+   files and session persistence disabled; a plugin-owned extension checks each read/search path
+   against the workspace and credential-shaped files, and blocks credential material in search
+   output. OpenCode runs standalone with project configuration disabled and a plugin-owned inline
+   reviewer agent that denies every action except local read, glob and list
+   (grep is denied because OpenCode cannot confine its search path) plus explicit denies for
+   credential-shaped files and outside directories. Antigravity and Devin run in a temporary
+   filtered view of the workspace outside the repository, without root agent configuration, so
+   project hooks and MCP servers are not discovered and credential files and symlinks are absent;
    instructions inside files remain untrusted data. Antigravity uses stream-json input with
    session-scoped permissions that deny writes, commands, network access, MCP and unsandboxed
    execution. Devin uses a plugin-owned permission file that denies execution, edits, writes,
-   fetches, MCP tools and subagents.
+   fetches, web search, MCP tools and subagents.
 
    `terminal:<agent>` supports any agent Orca launches. The worker writes the full review prompt
    to `.orca/review-loop/reviewer-prompt.md`, starts that agent through Orca with a short
@@ -114,9 +120,11 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    git. The agent only supplies the grouping, the explanations and the findings: unknown hunks are
    dropped, hunks it left out get a last group, and a finding keeps its line only if the diff
    shows that line.
-4. The review is written to `.orca/review-loop/review.orcareview.json` in the workspace, which is
-   added to `.git/info/exclude`. The review tab draws that file, and every button is a request to
-   the worker.
+4. The review is written atomically to `.orca/review-loop/review.orcareview.json` in the
+   workspace, which is added to `.git/info/exclude`. Because the file is workspace-visible, it is
+   signed with an HMAC key in plugin storage; the worker and the review tab both verify that tag
+   before trusting the file. The review tab draws that verified file, and every button is a
+   request to the worker.
 5. The review that runs after a fix is a re-check. The reviewer is told which lines changed
    since the last review and reads the whole function or block around each of them, since a fix
    can uncover a second problem in the same place. It may raise something new elsewhere only
@@ -145,6 +153,48 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    ticked finding as its own thread, then your summary as a comment. A finding GitLab refuses on
    its line goes into that comment with its file and line.
 
+## Trust boundaries and residual risks
+
+Review Loop reduces the blast radius of a malicious or broken review input; it does not make the
+model or the workspace trustworthy. The important boundaries are these:
+
+- **Reviewer backends are vendor permission systems, not a plugin sandbox.** The Claude, Pi,
+  OpenCode and Antigravity adapters are intended both to prevent mutation and to confine reads to
+  the review input, with credential-shaped files excluded from the diff, absent from mirrors, or
+  denied. Claude confinement uses `--restricted` plus `blockReadsOutsideWorkingDirectories`; use
+  Claude Code v2.1.257 or later. Fake-secret probes of the Pi, OpenCode and Antigravity adapters
+  have shown credential files blocked or absent and an arbitrary file outside the workspace denied,
+  but those guarantees ultimately depend on the installed CLI and version.
+- **Devin CLI is the exception for read confinement.** Its adapter denies execution, writes,
+  fetches, web search, MCP and subagents, runs in the filtered mirror and denies common credential
+  paths. Current Devin CLI versions still auto-approve read-only tools outside the workspace and
+  do not offer a workspace-only read boundary that the plugin can enforce. A prompt-injected
+  Devin reviewer can therefore read arbitrary non-credential files outside the workspace. Choose
+  another reviewer backend when reviewing code you do not trust with those files.
+- **`terminal:<agent>` is not enforced read-only.** It is a compatibility backend: the agent runs
+  as a normal Orca terminal with your usual permissions, and only the prompt asks it not to
+  modify files.
+- **Prompt-injection resistance is best-effort.** Diff sections, previous findings, dismissal
+  memory, verification output and findings sent to a fixing agent are wrapped behind per-prompt
+  random boundaries and labelled as data. That makes static delimiter injection much harder, but
+  a model can still follow malicious text. Do not treat the fencing as a hard security boundary.
+- **Fixing and question-answering agents run with your normal permissions.** They are launched as
+  ordinary Orca agent terminals. The verification command also runs in the workspace with your
+  permissions (through the shell), and even a command such as `npm test` can execute code from
+  the repository. Configure it only for repositories whose test/build entry points you already
+  trust. Process timeouts kill the command's process group, but they are not isolation.
+- **The HMAC tag is tamper evidence for workspace-file state, not defence against a fully
+  malicious agent.** It stops a repository or another writer of the workspace file from replacing
+  review state without the plugin-storage key. An agent already running with your user permissions
+  may be able to read plugin storage or otherwise act as you; that is outside the HMAC boundary.
+- **`.reviewloop.md` is trusted instructions.** Reading it from the base branch prevents the pull
+  request branch from changing it, but the base branch of an untrusted repository is still
+  attacker-controlled. Do not put instructions there that you would not give the reviewer.
+- **Nothing is posted or fixed automatically without a person starting it.** Pull-request review
+  text is shown in the submit form before sending, reviewer-controlled mentions and GitLab quick
+  actions are disarmed, and pull-request threads are sent to a fixing agent only when you choose
+  Fix on that thread.
+
 ## Settings
 
 Reviewer backend (`claude`, `pi`, `opencode`, `agy`/`antigravity`, `devin`, or
@@ -160,14 +210,38 @@ Orcas the panel can still use `orca agent installed --json` to offer the install
 but model and effort stay in the text settings because those hosts cannot carry them through
 `agent.launch`.
 
+## Agent compatibility
+
+| Reviewer setting | Runs | Read-only enforced | Reads outside workspace |
+| --- | --- | --- | --- |
+| `claude`, `pi`, `opencode`, `agy` / `antigravity` | headless CLI adapter | yes | blocked |
+| `devin` | headless CLI adapter | yes (no writes or execution) | **allowed**, see below |
+| `terminal:<agent>` | any agent in Orca's launch catalog, in a normal terminal | no, prompt only | not restricted |
+
+`terminal:<agent>` ids are matched case-insensitively against Orca's agent catalog, so ids with `-`
+or `.` work. Older Orcas without the catalog launch the id as typed; they apply the agent's default
+model and effort. The settings accept ids up to 80 characters. The plugin uses only Node APIs with
+fallbacks (for example `O_NOFOLLOW` is skipped on Windows), so it runs on macOS, Linux and Windows.
+
+**Devin residual risk.** The Devin adapter cannot confine reads to the workspace, so a prompt-injected
+review can read non-credential files elsewhere on the computer. The Review panel warns when Devin
+(directly or as `terminal:devin`) is the reviewer. Credential-shaped files (keys, `.env`, cloud and
+token files) are excluded from the diff and absent from the mirrors Devin reads, but that does not
+cover files outside the workspace.
+
+**Capability note.** `terminal:send` stays in the manifest: Orca's `terminal.close`, which Cancel fix
+and closing a finished or timed-out terminal reviewer use, needs it.
+
 ## Limits
 
 - Direct headless reviewers are limited to Claude Code, Pi, OpenCode, Antigravity CLI and Devin
   CLI. `terminal:<agent>` broadens reviewing to any Orca agent, but it is a compatibility backend,
   not a security boundary: nothing enforces the prompt's read-only instruction, agents may stop
   for permission, and completion depends on Orca's agent-status integration for that CLI. Prefer
-  a direct backend when one exists. Backend adapters are small and capability-based: adding one
-  means adding invocation, read-only enforcement and output decoding, not changing review logic.
+  a direct backend when one exists, and prefer a workspace-confined direct backend over Devin for
+  untrusted code. Backend adapters are small and capability-based: adding one means adding
+  invocation, mutation enforcement, read confinement where the CLI supports it and output
+  decoding, not changing review logic.
 - Findings are an agent's reading of the diff: check them before you act. The fix prompt is built
   from those findings, so a fix only starts when you press the button (and continues only within
   the fix rounds you set).
@@ -181,10 +255,11 @@ but model and effort stay in the text settings because those hosts cannot carry 
 - The verification command is only objective evidence for the command you configured; it is not a
   proof that the whole change is correct.
 - Workspaces on SSH hosts or paired servers are refused.
-- The exact read-only guarantees are the guarantees of the selected CLI's permission system. Keep
-  reviewer CLIs current: older versions may lack the headless, inline-configuration or permission
-  flags an adapter uses (OpenCode support is v2-style), and should fail rather than silently run
-  with more access.
+- The exact read-only and read-confinement guarantees are the guarantees of the selected CLI's
+  permission system. Keep reviewer CLIs current: older versions may lack the headless,
+  inline-configuration or permission flags an adapter uses (OpenCode support is v2-style), and
+  should fail rather than silently run with more access. Devin CLI's current limitation is called
+  out above because it is a limitation of the CLI rather than merely of this adapter.
 
 ## Measuring the loop
 

@@ -1,8 +1,10 @@
 // The commands the worker runs: git for the diff, and the reviewer agent.
 import { spawn } from 'node:child_process'
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { REVIEW_DIR } from './protocol'
+import { appendFile, lstat, mkdir, readFile, readlink } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { LOCKFILE, MAX_CHANGED_LINES } from './diff'
+import { REVIEW_DIR, type FileDiff } from './protocol'
+import { CREDENTIAL_REASON, credentialPath } from './sensitive'
 
 export type RunResult = { code: number; stdout: string; stderr: string }
 export type RunOptions = { cwd?: string; input?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }
@@ -11,13 +13,27 @@ const MAX_OUTPUT = 32 * 1024 * 1024
 
 function spawnRun(cmd: string, args: string[], options: RunOptions = {}): Promise<RunResult> {
   return new Promise((done, fail) => {
-    const child = spawn(cmd, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    // Its own process group on POSIX: a timeout or output cap must stop commands the child spawned,
+    // not leave them holding its pipes or running the rest of a verification command.
+    const child = spawn(cmd, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' })
     let stdout = ''
-    let stderr = ''
+    let stderrFull = ''
+    let stderrHead = ''
+    let stderrTail = ''
+    let stderrOverflow = false
     let stopped = ''
     const stop = (why: string) => {
       stopped = why
-      child.kill('SIGKILL')
+      if (process.platform === 'win32') {
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+        killer.on('error', () => child.kill('SIGKILL'))
+      } else if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      } else child.kill('SIGKILL')
     }
     const timer = setTimeout(() => stop('timed out'), options.timeoutMs ?? 60_000)
     child.stdout.on('data', (chunk: Buffer) => {
@@ -25,7 +41,15 @@ function spawnRun(cmd: string, args: string[], options: RunOptions = {}): Promis
       if (stdout.length > MAX_OUTPUT) stop('printed too much')
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString()).slice(-8000)
+      const text = chunk.toString()
+      if (!stderrOverflow) {
+        stderrFull += text
+        if (stderrFull.length > 8000) {
+          stderrOverflow = true
+          stderrHead = stderrFull.slice(0, 4000)
+          stderrTail = stderrFull.slice(-4000)
+        }
+      } else stderrTail = (stderrTail + text).slice(-4000)
     })
     child.on('error', (e: NodeJS.ErrnoException) => {
       clearTimeout(timer)
@@ -34,7 +58,7 @@ function spawnRun(cmd: string, args: string[], options: RunOptions = {}): Promis
     child.on('close', (code) => {
       clearTimeout(timer)
       if (stopped) fail(new Error(`${cmd} ${stopped}`))
-      else done({ code: code ?? 1, stdout, stderr })
+      else done({ code: code ?? 1, stdout, stderr: stderrOverflow ? `${stderrHead}\n…\n${stderrTail}` : stderrFull })
     })
     // A command that exits before reading its input must not crash the worker with EPIPE.
     child.stdin.on('error', () => undefined)
@@ -83,22 +107,36 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 const resolves = async (cwd: string, ref: string): Promise<boolean> =>
   (await exec.run('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd })).code === 0
 
+/** A leading dash would be read by git as an option; a forge or a config file can name any string. */
+export const assertRef = (ref: string): string => {
+  if (ref.startsWith('-') || /[\0\r\n]/.test(ref)) throw new Error(`"${ref}" is not a usable branch name`)
+  return ref
+}
+const safeRef = (ref: string | undefined): boolean => !!ref && !ref.startsWith('-') && !/[\0\r\n]/.test(ref)
+
 /** `prefer`: the branch the pull request merges into, used when the person set none and it is here. */
 async function baseRef(cwd: string, setting: string, prefer?: string): Promise<string> {
   if (setting) {
-    // A leading dash would be read by git as an option.
-    if (setting.startsWith('-') || !(await resolves(cwd, setting)))
+    if (!safeRef(setting) || !(await resolves(cwd, setting)))
       throw new Error(`Base branch "${setting}" was not found in this repository`)
     return setting
   }
   const head = await exec.run('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   for (const ref of [prefer, head.stdout.trim(), 'origin/main', 'origin/master', 'main', 'master'])
-    if (ref && (await resolves(cwd, ref))) return ref
+    if (safeRef(ref) && (await resolves(cwd, assertRef(ref as string)))) return ref as string
   throw new Error('No base branch found: set one in Settings, Plugins, Review Loop')
 }
 
 // The parser reads a/ and b/ paths: a person's diff.noprefix or diff.mnemonicPrefix must not change them.
 const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/']
+
+type TrackedChange = {
+  path: string
+  from?: string
+  status: FileDiff['status']
+  adds: number
+  dels: number
+}
 
 export type Collected = {
   branch: string
@@ -107,6 +145,122 @@ export type Collected = {
   headSha: string
   dirty: boolean
   patch: string
+  /** Files deliberately or necessarily left out of `patch`, already classified for the review. */
+  excluded: FileDiff[]
+}
+
+const number = (text: string): number => (/^\d+$/.test(text) ? Number(text) : 0)
+
+export function parseNameStatus(raw: string): TrackedChange[] {
+  const parts = raw.split('\0')
+  if (parts.at(-1) === '') parts.pop()
+  const out: TrackedChange[] = []
+  for (let i = 0; i < parts.length;) {
+    const code = parts[i++]
+    if (!code) continue
+    if (code[0] === 'R' || code[0] === 'C') {
+      const from = parts[i++] ?? ''
+      const path = parts[i++] ?? ''
+      if (path) out.push({ path, from, status: code[0] === 'R' ? 'renamed' : 'added', adds: 0, dels: 0 })
+    } else {
+      const path = parts[i++] ?? ''
+      const status = code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified'
+      if (path) out.push({ path, status, adds: 0, dels: 0 })
+    }
+  }
+  return out
+}
+
+/** Numstat is NUL-safe too; a rename has an empty path field, then its old and new paths. */
+export function parseNumstat(raw: string): Map<string, { adds: number; dels: number }> {
+  const parts = raw.split('\0')
+  if (parts.at(-1) === '') parts.pop()
+  const out = new Map<string, { adds: number; dels: number }>()
+  for (let i = 0; i < parts.length;) {
+    const first = parts[i++]
+    if (!first) continue
+    const one = first.indexOf('\t')
+    const two = first.indexOf('\t', one + 1)
+    if (one < 0 || two < 0) continue
+    const stat = { adds: number(first.slice(0, one)), dels: number(first.slice(one + 1, two)) }
+    let path = first.slice(two + 1)
+    if (!path) {
+      i++ // the rename's old path; the entry is keyed by its new one
+      path = parts[i++] ?? ''
+    }
+    if (path) out.set(path, stat)
+  }
+  return out
+}
+
+function trackedChanges(statusRaw: string, statRaw: string): TrackedChange[] {
+  const stats = parseNumstat(statRaw)
+  return parseNameStatus(statusRaw).map((change) => ({ ...change, ...(stats.get(change.path) ?? { adds: 0, dels: 0 }) }))
+}
+
+const changePaths = (change: TrackedChange): string[] => [...new Set([change.from, change.path].filter((p): p is string => !!p))]
+// Pathspecs are root-relative (:/ and top) because name-status and numstat paths are, whatever the cwd.
+const excludeSpec = (path: string): string => `:(top,exclude,literal)${path}`
+const onlySpec = (path: string): string => `:(top,literal)${path}`
+const MAX_PATHSPEC_ARGS = 16_000
+const MAX_PIECEMEAL = 500
+const PIECEMEAL_PARALLEL = 4
+
+const asDiff = (change: TrackedChange, skipped: FileDiff['skipped'], unreviewed?: string): FileDiff => ({
+  path: change.path,
+  status: change.status,
+  ...(change.from ? { from: change.from } : {}),
+  adds: change.adds,
+  dels: change.dels,
+  hunks: [],
+  ...(skipped ? { skipped } : {}),
+  ...(unreviewed ? { unreviewed } : {})
+})
+
+function appendPatch(patch: string, more: string): string {
+  if (!more) return patch
+  return `${patch}${more}${more.endsWith('\n') ? '' : '\n'}`
+}
+
+/** A diff that overflowed the process-output cap is retried file by file so one file cannot fail the review. */
+async function trackedDiffs(cwd: string, baseSha: string, changes: readonly TrackedChange[]): Promise<{ patch: string; excluded: FileDiff[] }> {
+  let patch = ''
+  const excluded: FileDiff[] = []
+  // Bounded: one git per file must not run unbounded or serially for a huge change; the rest is named, not dropped.
+  const some = changes.slice(0, MAX_PIECEMEAL)
+  for (const change of changes.slice(MAX_PIECEMEAL)) excluded.push(asDiff(change, 'unreviewed', 'collection limit'))
+  for (let at = 0; at < some.length; at += PIECEMEAL_PARALLEL) {
+    const batch = some.slice(at, at + PIECEMEAL_PARALLEL)
+    const results = await Promise.all(
+      batch.map((change) =>
+        exec
+          .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', ...changePaths(change).map(onlySpec)], { cwd })
+          .catch((e: unknown) => e as Error)
+      )
+    )
+    batch.forEach((change, i) => {
+      const r = results[i] as RunResult | Error
+      if (r instanceof Error || r.code !== 0) {
+        const why = r instanceof Error ? r.message : firstLine(r.stderr)
+        excluded.push(asDiff(change, /printed too much/.test(why) ? 'large' : 'unreviewed', /printed too much/.test(why) ? undefined : 'diff failed'))
+      } else if (patch.length + r.stdout.length > MAX_OUTPUT) excluded.push(asDiff(change, 'unreviewed', 'diff output budget'))
+      else patch = appendPatch(patch, r.stdout)
+    })
+  }
+  return { patch, excluded }
+}
+
+function syntheticSymlinkDiff(path: string, target: string): string | null {
+  if (/[\r\n]/.test(path) || /[\r\n]/.test(target)) return null
+  return [
+    `diff --git a/${path} b/${path}`,
+    'new file mode 120000',
+    '--- /dev/null',
+    `+++ b/${path}`,
+    '@@ -0,0 +1 @@',
+    `+${target}`,
+    ''
+  ].join('\n')
 }
 
 /** The workspace's changes against where its branch left the base: commits, uncommitted and new files. */
@@ -115,22 +269,86 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   const headSha = (await git(cwd, 'rev-parse', 'HEAD')).trim()
   const base = await baseRef(cwd, baseSetting, prefer)
   const baseSha = (await git(cwd, 'merge-base', 'HEAD', base)).trim()
-  let patch = await git(cwd, 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--')
-  const untracked = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z'))
+
+  const [statusRaw, statRaw] = await Promise.all([
+    git(cwd, 'diff', '--name-status', '-z', '-M', baseSha, '--'),
+    git(cwd, 'diff', '--numstat', '-z', '-M', baseSha, '--')
+  ])
+  const tracked = trackedChanges(statusRaw, statRaw)
+  const excluded: FileDiff[] = []
+  const reviewable: TrackedChange[] = []
+  for (const change of tracked) {
+    const credential = changePaths(change).some(credentialPath)
+    const skipped = credential ? 'unreviewed' : changePaths(change).some((p) => LOCKFILE.test(p)) ? 'lockfile' : change.adds + change.dels > MAX_CHANGED_LINES ? 'large' : undefined
+    if (skipped) excluded.push(asDiff(change, skipped, credential ? CREDENTIAL_REASON : undefined))
+    else reviewable.push(change)
+  }
+
+  const exclusions = [...new Set(excluded.flatMap((file) => (file.from ? [file.from, file.path] : [file.path])))]
+  let patch = ''
+  try {
+    // git diff has no --pathspec-from-file, and one argv entry per excluded file can pass the OS limit
+    // (about 32K characters on Windows): past a budget, collect change by change instead.
+    const specs = exclusions.map(excludeSpec)
+    if (specs.reduce((n, spec) => n + spec.length + 1, 0) > MAX_PATHSPEC_ARGS) throw new Error('printed too much: pathspec list too long')
+    patch = await git(cwd, 'diff', ...DIFF_FLAGS, '--no-textconv', '-M', baseSha, '--', ':/', ...specs)
+  } catch (e) {
+    // A huge aggregate diff must not lose every file: collect one change at a time and classify only the overflow.
+    if (!(e instanceof Error) || !e.message.includes('printed too much')) throw e
+    const piecemeal = await trackedDiffs(cwd, baseSha, reviewable)
+    patch = piecemeal.patch
+    excluded.push(...piecemeal.excluded)
+  }
+
+  const untrackedAll = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z'))
     .split('\0')
     .filter((p) => p && !p.startsWith('.orca/'))
-    // shortcut: the first 200 new files; more than that is not a change a person reviews.
-    .slice(0, 200)
+  // shortcut: the first 200 new files; more than that is not a change a person reviews.
+  const untracked = untrackedAll.slice(0, 200)
+  for (const path of untrackedAll.slice(200))
+    excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'collection limit' })
   for (const path of untracked) {
+    if (credentialPath(path)) {
+      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: CREDENTIAL_REASON })
+      continue
+    }
+    const stat = await lstat(join(cwd, path)).catch(() => null)
+    if (stat?.isSymbolicLink()) {
+      const target = await readlink(join(cwd, path)).catch(() => '')
+      const synthetic = target && syntheticSymlinkDiff(path, target)
+      if (synthetic && patch.length + synthetic.length <= MAX_OUTPUT) patch = appendPatch(patch, synthetic)
+      else excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'unsupported symlink' })
+      continue
+    }
+    if (!stat?.isFile()) {
+      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'not a regular file' })
+      continue
+    }
     // --no-index exits 1 when the files differ, which they always do here.
-    // A file whose diff is too big or too slow is left out; it must not fail the whole review.
     const r = await exec
       .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', path], { cwd })
-      .catch(() => null)
-    if (r) patch += r.stdout
+      .catch((e: unknown) => e as Error)
+    if (r instanceof Error || r.code > 1 || !r.stdout) {
+      const why = r instanceof Error ? r.message : firstLine(r.stderr)
+      excluded.push({
+        path,
+        status: 'added',
+        adds: 0,
+        dels: 0,
+        hunks: [],
+        skipped: /printed too much/.test(why) ? 'large' : 'unreviewed',
+        ...(/printed too much/.test(why) ? {} : { unreviewed: 'diff failed' })
+      })
+      continue
+    }
+    if (patch.length + r.stdout.length > MAX_OUTPUT) {
+      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'diff output budget' })
+      continue
+    }
+    patch = appendPatch(patch, r.stdout)
   }
   const dirty = (await git(cwd, 'status', '--porcelain')).trim() !== ''
-  return { branch, base, baseSha, headSha, dirty, patch }
+  return { branch, base, baseSha, headSha, dirty, patch, excluded }
 }
 
 export const headOf = async (cwd: string): Promise<string> => (await git(cwd, 'rev-parse', 'HEAD')).trim()

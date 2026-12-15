@@ -52,11 +52,12 @@ function checks(rollup: unknown): PullRequest['checks'] {
   return sum
 }
 
-const THREADS = `query($owner: String!, $repo: String!, $number: Int!) {
+const THREADS = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
-    reviewThreads(first: 100) { nodes { isResolved path line diffSide comments(first: 1) { nodes { author { login } body url } } } }
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { isResolved path line diffSide comments(first: 1) { nodes { author { login } body url } } } }
   } }
 }`
+const MAX_THREAD_PAGES = 50
 
 async function github(cwd: string, linked?: string): Promise<Found | null> {
   const fields = 'number,title,url,state,isDraft,baseRefName,headRefOid,reviewDecision,statusCheckRollup,author'
@@ -77,21 +78,53 @@ async function github(cwd: string, linked?: string): Promise<Found | null> {
     checks: checks(view.statusCheckRollup),
     mine: false
   }
-  // shortcut: the first 100 threads; page when a pull request has more.
-  const data = obj(
-    (await json('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${THREADS}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-F', `number=${number}`], cwd))?.data
-  )
+  const threadPage = (after?: string) =>
+    json(
+      'gh',
+      [
+        'api',
+        'graphql',
+        '--hostname',
+        host,
+        '-f',
+        `query=${THREADS}`,
+        '-f',
+        `owner=${owner}`,
+        '-f',
+        `repo=${repo}`,
+        '-F',
+        `number=${number}`,
+        ...(after ? ['-f', `after=${after}`] : [])
+      ],
+      cwd
+    )
+  // Every push and review can add threads. A page that cannot be read, or one still left after
+  // the safety cap, makes the threads unknown rather than letting a missing one look resolved.
+  const threadNodes: unknown[] = []
+  let complete = false
+  let after = ''
+  for (let page = 0; page < MAX_THREAD_PAGES && !complete; page++) {
+    const data = obj((await threadPage(after || undefined))?.data)
+    const threads = obj(obj(obj(data.repository).pullRequest).reviewThreads)
+    const nodes = threads.nodes
+    if (!Array.isArray(nodes)) break
+    threadNodes.push(...nodes)
+    const info = obj(threads.pageInfo)
+    if (info.hasNextPage !== true) complete = true
+    else if (typeof info.endCursor === 'string' && info.endCursor) after = info.endCursor
+    else break
+  }
   // The viewer is read on its own: a failed thread query must not make the person's own pull request look like someone else's.
   const viewer = String((await json('gh', ['api', 'user', '--hostname', host], cwd))?.login ?? '')
-  pr.mine = viewer !== '' && viewer === pr.author
+  pr.mine = viewer !== '' && viewer.toLowerCase() === pr.author.toLowerCase()
   // Without the viewer the person's own threads cannot be told apart: the threads are unknown.
-  const nodes = viewer ? obj(obj(obj(data.repository).pullRequest).reviewThreads).nodes : undefined
+  const nodes = viewer && complete ? threadNodes : undefined
   const threads: Thread[] = []
   for (const t of list(nodes).map(obj)) {
     const first = obj(list(obj(t.comments).nodes)[0])
     const author = String(obj(first.author).login ?? '')
     // The person's own threads are what they posted, from here or from GitHub: not findings for them.
-    if (t.isResolved || !first.url || author === viewer) continue
+    if (t.isResolved || !first.url || author.toLowerCase() === viewer.toLowerCase()) continue
     // A thread on a removed line names a line of the old file: the finding is then about the file.
     const line = typeof t.line === 'number' && t.diffSide !== 'LEFT' ? t.line : undefined
     threads.push({ url: String(first.url), author, body: String(first.body ?? ''), path: String(t.path ?? ''), line })
@@ -122,14 +155,21 @@ async function gitlab(cwd: string, linked?: string): Promise<Found | null> {
   const viewer = String(obj(data.currentUser).username ?? '')
   const mr = obj(obj(data.project).mergeRequest)
   // Every push and label change is a discussion too, so a busy merge request has pages of them.
-  // shortcut: the first 1000; a page that cannot be read leaves the threads unknown, not empty.
+  // A page that cannot be read leaves the threads unknown, not empty.
   let nodes: unknown[] | null = Array.isArray(obj(mr.discussions).nodes) ? list(obj(mr.discussions).nodes) : null
   let page = obj(obj(mr.discussions).pageInfo)
   for (let n = 1; nodes && page.hasNextPage && n < 10; n++) {
-    const more = obj(obj(obj(obj((await json('glab', [...graphql(host, DISCUSSIONS, path, iid), '-f', `after=${String(page.endCursor)}`], cwd))?.data).project).mergeRequest).discussions)
+    // No cursor to continue from: the rest cannot be read, so the threads are unknown.
+    if (typeof page.endCursor !== 'string' || !page.endCursor) {
+      nodes = null
+      break
+    }
+    const more = obj(obj(obj(obj((await json('glab', [...graphql(host, DISCUSSIONS, path, iid), '-f', `after=${page.endCursor}`], cwd))?.data).project).mergeRequest).discussions)
     nodes = Array.isArray(more.nodes) ? [...nodes, ...more.nodes] : null
     page = obj(more.pageInfo)
   }
+  // The cap is a safety bound, not completeness: anything left after it is unknown.
+  if (nodes && page.hasNextPage) nodes = null
   const refs = obj(view.diff_refs)
   const state = String(view.state)
   const merge = String(view.detailed_merge_status)
@@ -157,7 +197,7 @@ async function gitlab(cwd: string, linked?: string): Promise<Found | null> {
   for (const t of list(nodes).map(obj)) {
     const first = obj(list(obj(t.notes).nodes)[0])
     const author = String(obj(first.author).username ?? '')
-    if (!t.resolvable || t.resolved || !first.url || author === viewer) continue
+    if (!t.resolvable || t.resolved || !first.url || author.toLowerCase() === viewer.toLowerCase()) continue
     // A thread on no line of the diff, or on a removed one, is about the file or the whole change.
     const position = obj(first.position)
     threads.push({ url: String(first.url), author, body: String(first.body ?? ''), path: String(position.newPath ?? ''), line: typeof position.newLine === 'number' ? position.newLine : undefined })
@@ -180,7 +220,9 @@ export async function loadPr(cwd: string, link = false): Promise<Found | null> {
   const found = pull ? await github(cwd, pull) : merge ? await gitlab(cwd, merge) : ((await github(cwd)) ?? (await gitlab(cwd)))
   // Orca's sidebar, Checks panel and review tab show it once the workspace links it. Never one
   // the person unlinked in Orca.
-  if (found && link && !pull && !merge && !shown.suppressedGitHubPR && (found.pr.state === 'open' || found.pr.state === 'draft'))
+  const suppressed =
+    !found?.pr.gitlab && typeof shown.suppressedGitHubPR === 'number' && found?.pr.number === shown.suppressedGitHubPR
+  if (found && link && !pull && !merge && !suppressed && (found.pr.state === 'open' || found.pr.state === 'draft'))
     await exec.run(ORCA, ['reference', 'add', found.pr.url, ...worktree(cwd)], { cwd, timeoutMs: 30_000 }).catch(() => null)
   return found
 }
@@ -242,15 +284,18 @@ async function postGithub(cwd: string, pr: PullRequest, event: ReviewEvent, draf
 async function postGitlab(cwd: string, pr: PullRequest, event: ReviewEvent, draft: Draft): Promise<Sent> {
   const [host, path, iid] = mrParts(pr.url) as [string, string, string]
   const mr = `projects/${encodeURIComponent(path)}/merge_requests/${iid}`
-  const post = (what: string, body: unknown): Promise<RunResult> =>
-    exec.run('glab', ['api', '--hostname', host, '--method', 'POST', `${mr}/${what}`, '--input', '-', '-H', 'Content-Type: application/json'], { cwd, input: JSON.stringify(body), timeoutMs: 60_000 })
+  const failed = (e: unknown): RunResult => ({ code: -1, stdout: '', stderr: e instanceof Error ? e.message : String(e) })
+  const post = async (what: string, body: unknown): Promise<RunResult> =>
+    exec
+      .run('glab', ['api', '--hostname', host, '--method', 'POST', `${mr}/${what}`, '--input', '-', '-H', 'Content-Type: application/json'], { cwd, input: JSON.stringify(body), timeoutMs: 60_000 })
+      .catch(failed)
   if (event === 'APPROVE') {
     // sha: GitLab refuses the approval when the merge request moved past what was reviewed.
     const r = await post('approve', { sha: pr.headSha })
     if (r.code !== 0) throw new Error(`GitLab refused the approval: ${why(r)}`)
   }
   if (event === 'REQUEST_CHANGES') {
-    const r = await exec.run('glab', graphql(host, REQUEST_CHANGES, path, iid), { cwd, timeoutMs: 60_000 })
+    const r = await exec.run('glab', graphql(host, REQUEST_CHANGES, path, iid), { cwd, timeoutMs: 60_000 }).catch(failed)
     const answer = parsed(r.stdout)
     const errors = [...list(answer.errors), ...list(obj(obj(answer.data).mergeRequestRequestChanges).errors)]
     if (r.code !== 0 || errors.length > 0 || !obj(answer.data).mergeRequestRequestChanges) throw new Error(`GitLab refused the request for changes: ${why({ ...r, stdout: JSON.stringify({ errors }) })}`)

@@ -171,22 +171,33 @@ export async function readAgentModels(
   }
 }
 
+/** Orca ids are matched case-insensitively against the launch catalog (ids may hold '-' or '.'); older hosts get the id as typed. */
+export async function resolveAgentId(orca: OrcaWorkerApi, workspaceId: string, agent: string): Promise<string> {
+  if (!hasAgentLaunchCatalog(orca)) return agent
+  const catalog = await readAgentCatalog(orca, workspaceId).catch(() => null)
+  return catalog?.find((entry) => entry.id.toLowerCase() === agent.toLowerCase())?.id ?? agent
+}
+
 /** Launches through Orca, using host-managed model/effort preferences only when the host advertises that API. */
 export async function launchAgentWithPreferences(
   orca: OrcaWorkerApi,
   params: { workspaceId: string; agent: string; prompt?: string; model?: string; effort?: string }
 ): Promise<{ terminalId: string }> {
   const supported = hasAgentLaunchCatalog(orca)
+  const agent = await resolveAgentId(orca, params.workspaceId, params.agent)
   let model = params.model
   if (supported && !model && params.effort) {
-    const models = await readAgentModels(orca, params.workspaceId, params.agent).catch(() => null)
+    const models = await readAgentModels(orca, params.workspaceId, agent).catch(() => null)
     model = (models?.models.find((row) => row.isDefault) ?? models?.models[0])?.id
   }
   const result = await host(orca).call('agent.launch', {
     workspaceId: params.workspaceId,
-    agent: params.agent,
+    agent,
     ...(params.prompt ? { prompt: params.prompt } : {}),
     ...(supported && model ? { model, ...(params.effort ? { effort: params.effort } : {}) } : {})
   })
-  return { terminalId: text(record(result)?.terminalId) }
+  const terminalId = text(record(result)?.terminalId)
+  if (terminalId) return { terminalId }
+  // Not guessing which terminal it was: a new terminal of the same agent may be the user's own.
+  throw new Error('Orca did not name the agent terminal it launched; the agent may still be running, so check the workspace terminals')
 }

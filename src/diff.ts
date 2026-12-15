@@ -2,10 +2,10 @@
 // hunks by id, it never supplies diff text.
 import type { FileDiff, Hunk } from './protocol'
 
-const LOCKFILE =
+export const LOCKFILE =
   /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|\.terraform\.lock\.hcl)$/
 /** A file with more changed lines than this is listed, not shown. */
-const MAX_CHANGED_LINES = 1500
+export const MAX_CHANGED_LINES = 1500
 
 export function parseDiff(patch: string): { files: FileDiff[]; hunks: Hunk[] } {
   const files: FileDiff[] = []
@@ -49,6 +49,14 @@ export function parseDiff(patch: string): { files: FileDiff[]; hunks: Hunk[] } {
       newLeft = Number(header[4] ?? 1)
       hunk = { id: '', file: file.path, oldStart: Number(header[1]), newStart: Number(header[3]), lines: [] }
       byFile.get(file)?.push(hunk)
+    } else if (line.startsWith('old mode ')) {
+      const change = file.modeChange ?? { from: '', to: '' }
+      change.from = line.slice(9).trim()
+      file.modeChange = change
+    } else if (line.startsWith('new mode ')) {
+      const change = file.modeChange ?? { from: '', to: '' }
+      change.to = line.slice(9).trim()
+      file.modeChange = change
     } else if (line.startsWith('new file mode')) file.status = 'added'
     else if (line.startsWith('deleted file mode')) file.status = 'deleted'
     else if (line.startsWith('rename from ')) {
@@ -62,6 +70,7 @@ export function parseDiff(patch: string): { files: FileDiff[]; hunks: Hunk[] } {
 
   const hunks: Hunk[] = []
   for (const f of files) {
+    if (f.modeChange && (!f.modeChange.from || !f.modeChange.to || f.modeChange.from === f.modeChange.to)) delete f.modeChange
     if (!f.skipped && LOCKFILE.test(f.path)) f.skipped = 'lockfile'
     if (!f.skipped && f.adds + f.dels > MAX_CHANGED_LINES) f.skipped = 'large'
     if (f.skipped) continue
