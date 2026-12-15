@@ -275,7 +275,7 @@ export default function Panel() {
         />
       )}
       {r?.pr && <Text muted>{prText(r.pr)}</Text>}
-      {busy && <Spinner label={busy.title} />}
+      {busy && <Spinner label={r.progress ?? busy.title} />}
       {r?.state === 'ready' && <Text muted>{r.summary}</Text>}
       <Row gap="xs" wrap>
         {r && <Button onPress={() => act('review.open')}>Open review</Button>}

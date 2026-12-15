@@ -7,6 +7,7 @@ import type { JsonValue } from 'orca/host'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { hmacSha256 } from '../editor/hmac'
 import { exec } from './git'
+import { coverageGaps } from './guide'
 import { canonicalJson } from './integrity'
 import { REVIEW_FILE, type Review } from './protocol'
 import { TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY, terminalTiming } from './terminal-reviewer'
@@ -187,6 +188,79 @@ test('a malformed reviewer answer becomes a review error instead of remaining in
   } finally {
     exec.run = realRun
   }
+})
+
+/** Reviews a change too big for one prompt with a faked claude that answers each part from its prompt; `fail` names a file whose part fails. */
+async function reviewInParts(fail?: string): Promise<{ review: Review; prompts: string[] }> {
+  const dir = repo()
+  // Three new files of about 100K characters each in the prompt: no two fit in one.
+  for (const n of [1, 2, 3])
+    writeFileSync(join(dir, `big${n}.ts`), Array.from({ length: 1000 }, (_, i) => `export const v${i} = '${'x'.repeat(80)}'\n`).join(''))
+  const prompts: string[] = []
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd !== 'claude') return NONE
+    const prompt = options?.input ?? ''
+    prompts.push(prompt)
+    if (fail && prompt.includes(` ${fail}\n`)) return { code: 1, stdout: '', stderr: 'reviewer crashed' }
+    const shown = [...prompt.matchAll(/^### (h\d+) (\S+)$/gm)]
+    const reply = prompt.includes('<review_parts-')
+      ? { summary: 'Overall.' }
+      : {
+          summary: `Part with ${shown.map((m) => m[2]).join(', ')}.`,
+          risk: { level: prompt.includes(' big3.ts\n') ? 'high' : 'low', explanation: 'e' },
+          groups: [{ title: 'Part', explanation: '', hunks: shown.map((m) => m[1]) }],
+          // Every part reports the same problem once, and one of its own.
+          findings: [
+            { severity: 'warning', title: 'Shared problem', detail: 'd', file: 'a.ts', line: 1 },
+            ...shown.map((m) => ({ severity: 'bug', title: `Problem in ${m[2]}`, detail: 'd', file: m[2], line: 1 }))
+          ]
+        }
+    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
+  }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    await worker.deactivate()
+    return { review: JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review, prompts }
+  } finally {
+    exec.run = realRun
+  }
+}
+
+test('a diff too big for one prompt is reviewed in parts and merged into one review', async () => {
+  const { review, prompts } = await reviewInParts()
+  assert.equal(review.state, 'ready')
+  // Three parts and one overall summary.
+  assert.equal(prompts.length, 4)
+  assert.equal(prompts.filter((p) => p.includes('reviewed in 3 parts')).length, 3)
+  assert.equal(review.summary, 'Overall.')
+  assert.equal(review.risk?.level, 'high')
+  assert.deepEqual(review.findings.map((f) => f.title).sort(), ['Problem in a.ts', 'Problem in b.ts', 'Problem in big1.ts', 'Problem in big2.ts', 'Problem in big3.ts', 'Shared problem'])
+  assert.equal(new Set(review.findings.map((f) => f.id)).size, review.findings.length)
+  assert.deepEqual([review.coverage?.promptHunks, review.coverage?.deferredHunks, review.coverage?.failedHunks], [5, 0, undefined])
+  assert.ok(!review.groups.some((g) => g.title === 'Other changes'))
+})
+
+test('a failed part leaves its hunks unreviewed and the rest of the review stands', async () => {
+  const { review, prompts } = await reviewInParts('big2.ts')
+  assert.equal(review.state, 'ready')
+  assert.equal(prompts.length, 4)
+  assert.ok(!review.findings.some((f) => f.file === 'big2.ts'))
+  assert.equal(review.coverage?.failedHunks, 1)
+  assert.deepEqual(coverageGaps(review.coverage), ['1 hunk was not reviewed: reviewer call failed'])
+  assert.deepEqual(review.groups.at(-1)?.hunks.length, 1)
 })
 
 test('concurrent dismissals are both remembered', async () => {
