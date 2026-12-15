@@ -9,7 +9,7 @@ import { hmacSha256 } from '../editor/hmac'
 import { exec } from './git'
 import { coverageGaps } from './guide'
 import { canonicalJson } from './integrity'
-import { REVIEW_FILE, type Review } from './protocol'
+import { REVIEW_FILE, type PanelState, type Review } from './protocol'
 import { TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY, terminalTiming } from './terminal-reviewer'
 import * as main from './worker'
 
@@ -191,7 +191,7 @@ test('a malformed reviewer answer becomes a review error instead of remaining in
 })
 
 /** Reviews a change too big for one prompt with a faked claude that answers each part from its prompt; `fail` names a file whose part fails. */
-async function reviewInParts(fail?: string): Promise<{ review: Review; prompts: string[] }> {
+async function reviewInParts(fail?: string): Promise<{ review: Review; prompts: string[]; panel: PanelState }> {
   const dir = repo()
   // Three new files of about 100K characters each in the prompt: no two fit in one.
   for (const n of [1, 2, 3])
@@ -232,8 +232,9 @@ async function reviewInParts(fail?: string): Promise<{ review: Review; prompts: 
     const worker = await mountWorker(main, { host })
     await worker.request('review.run', {})
     await main.settled()
+    const panel = await worker.request('review.state')
     await worker.deactivate()
-    return { review: JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review, prompts }
+    return { review: JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review, prompts, panel }
   } finally {
     exec.run = realRun
   }
@@ -254,13 +255,15 @@ test('a diff too big for one prompt is reviewed in parts and merged into one rev
 })
 
 test('a failed part leaves its hunks unreviewed and the rest of the review stands', async () => {
-  const { review, prompts } = await reviewInParts('big2.ts')
+  const { review, prompts, panel } = await reviewInParts('big2.ts')
   assert.equal(review.state, 'ready')
   assert.equal(prompts.length, 4)
   assert.ok(!review.findings.some((f) => f.file === 'big2.ts'))
   assert.equal(review.coverage?.failedHunks, 1)
   assert.deepEqual(coverageGaps(review.coverage), ['1 hunk was not reviewed: reviewer call failed'])
   assert.deepEqual(review.groups.at(-1)?.hunks.length, 1)
+  // The saved review, with its new coverage field, passes the integrity check the panel reads through.
+  assert.equal(panel.review?.coverage?.failedHunks, 1)
 })
 
 test('concurrent dismissals are both remembered', async () => {
