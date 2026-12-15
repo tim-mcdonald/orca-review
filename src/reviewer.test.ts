@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { assert, test } from 'orca/testing'
 import * as ts from 'typescript'
 import { exec, type RunOptions, type RunResult } from './git'
-import { askReviewer, claudeSupportsRestricted, resetClaudeProbe, reviewerAgent, shadowLimits, shadowWorkspace, staleMs } from './reviewer'
+import { askReviewer, claudeSupportsRestricted, resetClaudeProbe, reviewerAgent, shadowLimits, shadowWorkspace, staleMs, withReviewerMirror } from './reviewer'
 import { UNCONFINED_REVIEWERS } from './protocol'
 
 
@@ -409,4 +409,33 @@ test('stale temp directories are swept on the next review', async () => {
     staleMs.value = realMs
   }
   assert.equal(existsSync(old), false)
+})
+
+test('a multi-call agy or devin review mirrors the workspace once and cleans it up', async () => {
+  for (const agent of ['agy', 'devin']) {
+    const dir = workspace()
+    const cwds: string[] = []
+    await fake(
+      (_cmd, _args, options) => {
+        cwds.push(options?.cwd ?? '')
+        return {
+          code: 0,
+          stdout: agent === 'agy' ? `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } })}\n` : 'ok\n',
+          stderr: ''
+        }
+      },
+      () =>
+        withReviewerMirror(dir, agent, async (mirror) => {
+          assert.ok(mirror)
+          await Promise.all([1, 2, 3].map((n) => askReviewer(dir, `part ${n}`, '', agent, mirror)))
+          cwds.push(mirror)
+        })
+    )
+    const mirror = cwds.pop() ?? ''
+    assert.equal(cwds.length, 3)
+    assert.deepEqual([...new Set(cwds)], [mirror])
+    assert.equal(existsSync(mirror), false)
+    rmSync(dir, { recursive: true, force: true })
+  }
+  await withReviewerMirror('/repo', 'claude', async (mirror) => assert.equal(mirror, undefined))
 })

@@ -1,18 +1,10 @@
 // The workspace's GitHub pull request or GitLab merge request: found through Orca's own link or the
 // forge's CLI, then read and reviewed with `gh` or `glab`. Both are a `PullRequest` to the rest.
-import { join } from 'node:path'
-import { exec, type RunResult } from './git'
+import { exec, ORCA, type RunResult } from './git'
 import type { Draft, Thread } from './guide'
+import { isObj } from './integrity'
 import type { PullRequest, ReviewEvent } from './protocol'
 
-/** Orca's own CLI: where Orca says it is, else inside the macOS app the worker runs in, else on PATH. */
-const ORCA = process.env.ORCA_CLI_BIN_DIR
-  ? join(process.env.ORCA_CLI_BIN_DIR, 'orca')
-  : process.platform === 'darwin' && process.execPath.includes('.app/')
-    ? `${process.execPath.split('.app/')[0]}.app/Contents/Resources/bin/orca`
-    : 'orca'
-
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const obj = (v: unknown): Record<string, unknown> => (isObj(v) ? v : {})
 const parsed = (text: string): Record<string, unknown> => {
@@ -189,8 +181,8 @@ async function gitlab(cwd: string, linked?: string): Promise<Found | null> {
       failing: Number(/^(failed|canceled)$/.test(pipeline)),
       pending: Number(pipeline !== '' && !/^(success|skipped|failed|canceled)$/.test(pipeline))
     },
-    // GitLab decides by project settings whether an author may approve: its answer is shown, not guessed.
-    mine: false,
+    // Authorship only: GitLab decides by project settings whether an author may approve, so approval is not blocked on it.
+    mine: viewer !== '' && viewer.toLowerCase() === String(obj(view.author).username ?? '').toLowerCase(),
     gitlab: { base: String(refs.base_sha ?? ''), start: String(refs.start_sha ?? '') }
   }
   const threads: Thread[] = []

@@ -2,7 +2,7 @@
 // rewrites the file, and Orca hands the new document back. Text from the review is always set
 // as text, never as HTML: the reviewer's words and the diff are untrusted.
 import { coverageGaps, fixTargets, inlineOk, phaseOf, phaseText, postable, postPreview, prNoun, prRef } from '../src/guide'
-import { canonicalJson, integrityStorageKey } from '../src/integrity'
+import { canonicalJson, integrityStorageKey, plural } from '../src/integrity'
 import { restoreFocus, snapshotFocus } from './focus'
 import { hmacSha256 } from './hmac'
 import {
@@ -124,7 +124,6 @@ async function trustedReview(stored: StoredReview): Promise<Trust> {
   return { review: unsigned as Review }
 }
 const where = (f: Finding): string => (f.line ? `${f.file}:${f.line}` : f.file)
-const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
 
 function elapsed(since: number): string {
   const s = Math.max(0, Math.round((Date.now() - since) / 1000))
@@ -613,7 +612,7 @@ function formView(r: Review, pr: PullRequest, draft: NonNullable<typeof form>): 
       'seg',
       '',
       // GitHub takes only comments from a pull request's author.
-      ...EVENTS.filter(([event]) => !pr.mine || event === 'COMMENT').map(([event, label]) => {
+      ...EVENTS.filter(([event]) => !pr.mine || pr.gitlab || event === 'COMMENT').map(([event, label]) => {
         const b = button(label, () => void (draft.event = event), '')
         b.setAttribute('aria-pressed', String(draft.event === event))
         return b
@@ -764,7 +763,7 @@ document.addEventListener('keydown', (e) => {
   const kind = ({ a: 'APPROVE', r: 'REQUEST_CHANGES', c: 'COMMENT' } as const)[e.key]
   if (e.key === 'n') void act(() => request('review.refresh', { workspaceId: r.workspaceId }))
   // An open form keeps its words and ticks: the key changes only its kind.
-  else if (kind && reviewable(r.pr) && (kind === 'COMMENT' || !r.pr.mine))
+  else if (kind && reviewable(r.pr) && (kind === 'COMMENT' || !r.pr.mine || r.pr.gitlab))
     void act(() => void (form ? (form.event = kind) : openForm(r, kind)))
 })
 

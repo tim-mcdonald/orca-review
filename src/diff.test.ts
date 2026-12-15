@@ -84,3 +84,9 @@ test('a mode-only change is visible as file metadata', () => {
   assert.equal(files[0]?.skipped, undefined)
   assert.equal(hunks.length, 0)
 })
+
+test('a path with a space loses the trailing tab git adds to its headers', () => {
+  const { files, hunks } = parseDiff('diff --git a/my file.txt b/my file.txt\nindex 1..2 100644\n--- a/my file.txt\t\n+++ b/my file.txt\t\n@@ -1 +1 @@\n-a\n+b\n')
+  assert.equal(files[0]?.path, 'my file.txt')
+  assert.equal(hunks[0]?.file, 'my file.txt')
+})

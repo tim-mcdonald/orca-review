@@ -396,9 +396,9 @@ export function agyReviewerSettings(shadow: string) {
   }
 }
 
-async function askAgy(cwd: string, prompt: string, model: string): Promise<string> {
+async function askAgy(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
   return temporary({}, async (dir) => {
-    const shadow = await shadowWorkspace(cwd, dir)
+    const shadow = mirror ?? (await shadowWorkspace(cwd, dir))
     const r = await exec.run(
       'agy',
       [
@@ -484,7 +484,7 @@ const DEVIN_REVIEWER_CONFIG = {
   }
 }
 
-async function askDevin(cwd: string, prompt: string, model: string): Promise<string> {
+async function askDevin(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
   return temporary(
     { 'prompt.txt': prompt, 'config.json': JSON.stringify(DEVIN_REVIEWER_CONFIG) },
     async (dir) => {
@@ -502,15 +502,25 @@ async function askDevin(cwd: string, prompt: string, model: string): Promise<str
           'false',
           ...(model ? ['--model', model] : [])
         ],
-        { cwd: await shadowWorkspace(cwd, dir), timeoutMs: 20 * 60_000 }
+        { cwd: mirror ?? (await shadowWorkspace(cwd, dir)), timeoutMs: 20 * 60_000 }
       )
       return textReply('devin', r)
     }
   )
 }
 
-/** Asks the configured reviewer, headless and read-only, in the workspace. */
-export async function askReviewer(cwd: string, prompt: string, model: string, agent = 'claude'): Promise<string> {
+/**
+ * Builds the filtered mirror once for a multi-call review (agy and devin only; others get undefined)
+ * and removes it after. Pass it to askReviewer so each call reuses it instead of copying the workspace.
+ */
+export async function withReviewerMirror<T>(cwd: string, agent: string, run: (mirror?: string) => Promise<T>): Promise<T> {
+  const kind = reviewerAgent(agent)
+  if (kind !== 'agy' && kind !== 'devin') return run()
+  return temporary({}, async (dir) => run(await shadowWorkspace(cwd, dir)))
+}
+
+/** Asks the configured reviewer, headless and read-only, in the workspace (or in `mirror`, see withReviewerMirror). */
+export async function askReviewer(cwd: string, prompt: string, model: string, agent = 'claude', mirror?: string): Promise<string> {
   switch (reviewerAgent(agent)) {
     case 'claude':
       return askClaude(cwd, prompt, model)
@@ -519,8 +529,8 @@ export async function askReviewer(cwd: string, prompt: string, model: string, ag
     case 'opencode':
       return askOpencode(cwd, prompt, model)
     case 'agy':
-      return askAgy(cwd, prompt, model)
+      return askAgy(cwd, prompt, model, mirror)
     case 'devin':
-      return askDevin(cwd, prompt, model)
+      return askDevin(cwd, prompt, model, mirror)
   }
 }

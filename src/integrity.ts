@@ -2,7 +2,9 @@
 
 export const integrityStorageKey = (workspaceId: string): string => `review-file-key:${workspaceId}`
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
 
 /** JSON with object keys in one order, so the integrity tag does not depend on how a file was written.
  *  Only the top-level `integrity` key is the tag itself; nested keys of that name are review data. */

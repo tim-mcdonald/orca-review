@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeF
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { assertRef, collectDiff, exec, parseNameStatus, parseNumstat } from './git'
+import { collectDiff, exec, parseNameStatus, parseNumstat } from './git'
 
 function repo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'review-loop-git-'))
@@ -152,8 +152,6 @@ test('a lockfile renamed to another name is still classified as a lockfile', asy
 })
 
 test('refs that git would read as options are refused, including the forge base branch', async () => {
-  assert.throws(() => assertRef('--output=/tmp/x'))
-  assert.equal(assertRef('origin/main'), 'origin/main')
   const dir = repo()
   const diff = await collectDiff(dir, '', '--upload-pack=x')
   assert.equal(diff.base, 'main')

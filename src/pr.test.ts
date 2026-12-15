@@ -311,6 +311,27 @@ test('GitLab authorship is compared case-insensitively', async () => {
   try {
     const found = await loadPr(dir())
     assert.deepEqual(found?.threads, [])
+    assert.equal(found?.pr.mine, false)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a GitLab merge request is mine when the signed-in user wrote it', async () => {
+  const realRun = exec.run
+  exec.run = async (cmd, args) => {
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (cmd !== 'glab') return NONE
+    if (args[0] === 'mr') return ok(glView)
+    if (args[0] === 'api') {
+      const page = glPage(1, false)
+      page.data.currentUser.username = 'BOB'
+      return ok(page)
+    }
+    return NONE
+  }
+  try {
+    assert.equal((await loadPr(dir()))?.pr.mine, true)
   } finally {
     exec.run = realRun
   }
