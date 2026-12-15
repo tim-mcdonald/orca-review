@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fileTier, fixPrompt, fixTargets, inlineOk, mergeThreads, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewPrompt } from './guide'
-import { SCHEMA, type PullRequest, type Review } from './protocol'
+import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fileTier, fixPrompt, fixTargets, inlineOk, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewParts, reviewPrompt } from './guide'
+import { SCHEMA, type Hunk, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -503,4 +503,115 @@ test('fileTier tells code from tests and docs, on any path separator', () => {
   for (const p of ['src/worker.ts', 'main.tf', 'deploy/values.yaml', 'Dockerfile', 'src/contest.ts', 'latest/x.go']) assert.equal(fileTier(p), 0, p)
   for (const p of ['src/a.test.ts', 'src/a.spec.tsx', 'tests/x.py', 'pkg/x_test.go', 'src\\__tests__\\x.js', 'a/__snapshots__/x.snap', 'test_helpers/x.rb'.replace('test_helpers', 'test')]) assert.equal(fileTier(p), 1, p)
   for (const p of ['README.md', 'docs/guide.mdx', 'NOTES.txt']) assert.equal(fileTier(p), 2, p)
+})
+
+/** A hunk of `rows` added lines; each shows as about 100 characters in the prompt. */
+const sized = (id: string, file: string, rows: number, newStart = 1): Hunk => ({ id, file, oldStart: 1, newStart, lines: Array.from({ length: rows }, () => `+${'x'.repeat(91)}`) })
+const withHunks = (hunks: Hunk[]): Review =>
+  review({ hunks, files: [...new Set(hunks.map((h) => h.file))].map((path) => ({ path, status: 'modified' as const, adds: 1, dels: 0, hunks: hunks.filter((h) => h.file === path).map((h) => h.id) })) })
+
+test('a diff over one prompt is split into parts that keep each file together', () => {
+  // a.ts is about 90K in two hunks, b.ts and c.ts about 65K each.
+  const r = withHunks([sized('h1', 'a.ts', 450), sized('h2', 'b.ts', 650), sized('h3', 'a.ts', 450, 900), sized('h4', 'c.ts', 650)])
+  // One prompt packs hunk by hunk, as before.
+  assert.deepEqual(reviewParts(r), [['h1', 'h2']])
+  assert.deepEqual(reviewParts(r, undefined, MAX_REVIEW_CALLS), [['h1', 'h3'], ['h2', 'h4']])
+  assert.deepEqual([coverageOf(r, undefined, MAX_REVIEW_CALLS).promptHunks, coverageOf(r, undefined, MAX_REVIEW_CALLS).deferredHunks], [4, 0])
+  // A diff that fits one prompt is never split.
+  assert.deepEqual(reviewParts(withHunks([sized('h1', 'a.ts', 10), sized('h2', 'b.ts', 10)]), undefined, MAX_REVIEW_CALLS), [['h1', 'h2']])
+  const prompt = reviewPrompt(r, '', undefined, [], MAX_REVIEW_CALLS, 1)
+  assert.ok(prompt.includes('### h2 b.ts') && prompt.includes('### h4 c.ts') && !prompt.includes('### h1 a.ts'))
+  assert.match(prompt, /reviewed in 2 parts/)
+  assert.match(prompt, /<other_files-[0-9a-f]{16}>\na\.ts\n<\/other_files-/)
+  // A carried finding is re-checked only by the part that shows its file.
+  const carried = { ...r, findings: [{ id: 'F1', severity: 'bug' as const, title: 'Old', detail: '', file: 'c.ts', status: 'fixing' as const }] }
+  const previous = /<previous_findings-[0-9a-f]{16}>\n/
+  assert.deepEqual([0, 1].map((part) => previous.test(reviewPrompt(carried, '', undefined, [], MAX_REVIEW_CALLS, part))), [false, true])
+})
+
+test('at most four parts are read; a file too big for one is split at hunk boundaries, a hunk too big for one is deferred', () => {
+  const six = withHunks(['a', 'b', 'c', 'd', 'e', 'f'].map((f, i) => sized(`h${i + 1}`, `${f}.ts`, 1000)))
+  assert.equal(reviewParts(six, undefined, MAX_REVIEW_CALLS).length, 4)
+  const coverage = coverageOf(six, undefined, MAX_REVIEW_CALLS)
+  assert.deepEqual([coverage.promptHunks, coverage.deferredHunks], [4, 2])
+  // The first part names the deferred hunks for the reviewer to read itself, as a single prompt does.
+  assert.match(reviewPrompt(six, '', undefined, [], MAX_REVIEW_CALLS, 0), /<unshown_hunks-[0-9a-f]{16}>[\s\S]*h5 e\.ts[\s\S]*h6 f\.ts/)
+  assert.ok(!/<unshown_hunks-[0-9a-f]{16}>\n/.test(reviewPrompt(six, '', undefined, [], MAX_REVIEW_CALLS, 1)))
+  const big = withHunks([sized('h1', 'big.ts', 650), sized('h2', 'big.ts', 650, 700), sized('h3', 'big.ts', 650, 1400), sized('h4', 'huge.ts', 1600)])
+  assert.deepEqual(reviewParts(big, undefined, MAX_REVIEW_CALLS), [['h1', 'h2'], ['h3']])
+  assert.equal(coverageOf(big, undefined, MAX_REVIEW_CALLS).deferredHunks, 1)
+})
+
+test('replies of a review read in parts merge into one review', () => {
+  const hunks = ['a', 'b', 'c', 'd'].map((f, i) => ({ id: `h${i + 1}`, file: `${f}.ts`, oldStart: 1, newStart: 1, lines: ['+x', '+y'] }))
+  const r = withHunks(hunks)
+  const base: Review = {
+    ...r,
+    coverage: coverageOf(r),
+    findings: [
+      { id: 'F1', severity: 'bug', title: 'Old in d', detail: '', file: 'd.ts', line: 1, status: 'fixing' },
+      { id: 'F2', severity: 'bug', title: 'Old in a', detail: '', file: 'a.ts', line: 1, status: 'fixing' }
+    ],
+    nextFinding: 3
+  }
+  const parts = [['h1', 'h2'], ['h3'], ['h4']]
+  const replies = [
+    JSON.stringify({
+      summary: 'Part one.',
+      risk: { level: 'medium', explanation: 'm' },
+      // h3 belongs to another part: this part cannot place it.
+      groups: [{ title: 'A and B', explanation: '', hunks: ['h1', 'h2', 'h3'] }],
+      findings: [{ severity: 'bug', title: 'Null deref', detail: 'd', file: 'a.ts', line: 1 }],
+      previous: [{ id: 'F2', status: 'fixed', note: 'done' }]
+    }),
+    JSON.stringify({
+      summary: 'Part two.',
+      risk: { level: 'high', explanation: 'h' },
+      groups: [{ title: 'C', explanation: '', hunks: ['h3'] }],
+      findings: [
+        { severity: 'bug', title: 'Null-deref!', detail: 'd', file: 'a.ts', line: 1 },
+        { severity: 'info', title: 'Other', detail: 'd', file: 'c.ts', line: 2 }
+      ],
+      // F2 was not shown to this part: its verdict is ignored.
+      previous: [{ id: 'F2', status: 'open' }]
+    }),
+    undefined
+  ]
+  const merged = mergeReplies(base, parts, replies)
+  assert.equal(merged.summary, 'Part one.\n\nPart two.')
+  assert.deepEqual(merged.risk, { level: 'high', explanation: 'h' })
+  assert.deepEqual(merged.groups.map((g) => g.hunks), [['h1', 'h2'], ['h3'], ['h4']])
+  assert.equal(merged.groups[2]?.title, 'Other changes')
+  assert.deepEqual(merged.findings.map((f) => [f.id, f.title, f.status]), [
+    ['F1', 'Old in d', 'open'],
+    ['F2', 'Old in a', 'fixed'],
+    ['F3', 'Null deref', 'open'],
+    ['F4', 'Other', 'open']
+  ])
+  assert.equal(merged.nextFinding, 5)
+  assert.deepEqual([merged.coverage?.promptHunks, merged.coverage?.failedHunks], [3, 1])
+  assert.deepEqual(coverageGaps(merged.coverage), ['1 hunk was not reviewed: reviewer call failed'])
+  // The overall summary call sees the parts' words only inside its fence.
+  assert.match(overviewPrompt(merged), /<review_parts-[0-9a-f]{16}>[\s\S]*Part one\.[\s\S]*bug: Null deref \(a\.ts\)[\s\S]*<\/review_parts-/)
+  assert.equal(mergeReplies(base, parts, replies, JSON.stringify({ summary: 'Overall.' })).summary, 'Overall.')
+  assert.equal(mergeReplies(base, parts, replies, 'not json').summary, 'Part one.\n\nPart two.')
+  // An unusable reply counts as a failed part; when none is usable the review fails.
+  assert.equal(mergeReplies(base, parts, [replies[0], 'nonsense', undefined]).coverage?.failedHunks, 2)
+  assert.throws(() => mergeReplies(base, parts, [undefined, 'nonsense', undefined]), /did not answer with JSON/)
+})
+
+test('merged replies keep the caps on groups and new findings', () => {
+  const hunks = Array.from({ length: 160 }, (_, i) => ({ id: `h${i + 1}`, file: `f${i}.ts`, oldStart: 1, newStart: 1, lines: ['+x'] }))
+  const parts = [hunks.slice(0, 80).map((h) => h.id), hunks.slice(80).map((h) => h.id)]
+  const reply = (ids: string[]) =>
+    JSON.stringify({
+      summary: 's',
+      groups: ids.map((id) => ({ title: id, explanation: '', hunks: [id] })),
+      findings: ids.map((id) => ({ severity: 'warning', title: `Problem ${id}`, detail: '', file: 'a.ts' }))
+    })
+  const merged = mergeReplies(withHunks(hunks), parts, parts.map(reply))
+  assert.equal(merged.groups.length, 100)
+  assert.equal(merged.groups.at(-1)?.title, 'Other changes')
+  assert.equal(merged.groups.flatMap((g) => g.hunks).length, 160)
+  assert.equal(merged.findings.length, 100)
 })

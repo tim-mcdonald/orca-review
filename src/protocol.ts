@@ -45,6 +45,8 @@ export type ReviewCoverage = {
   promptHunks: number
   /** Hunks omitted from the prompt by the diff budget; the reviewer was told to read their files itself. */
   deferredHunks: number
+  /** Hunks sent in a part of a split review whose reviewer call failed: not reviewed. */
+  failedHunks?: number
   /** Binary and lockfile diffs intentionally excluded as review input. */
   excludedFiles: number
   /** Files skipped only because their diff is large: real review input the prompt did not cover. */
@@ -167,6 +169,8 @@ export type PanelState = {
   workspace: { id: string; name: string } | null
   review: Pick<Review, 'state' | 'error' | 'branch' | 'base' | 'round' | 'summary' | 'findings' | 'pr' | 'verification' | 'coverage'> & {
     phase: Phase
+    /** Which part of a review split into several reviewer calls is being read. */
+    progress?: string
     /** Set when the review file failed integrity checks and was ignored; says why. */
     reviewRejected?: string
   } | null

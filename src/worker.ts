@@ -11,7 +11,7 @@ import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from
 import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
 import { askReviewer } from './reviewer'
 import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
-import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, mergeThreads, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewPrompt, type DismissedPattern } from './guide'
+import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewParts, reviewPrompt, type DismissedPattern } from './guide'
 import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
 import { rejectWorkspaceLinks } from './workspace-paths'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
@@ -21,6 +21,8 @@ type Workspace = { id: string; name: string; path: string }
 /** Reviews in flight, by workspace id. */
 const running = new Map<string, Promise<void>>()
 const verifying = new Map<string, Promise<void>>()
+/** Which part of a split review is being read, by workspace id, for the panel. */
+const progress = new Map<string, string>()
 /** Workspaces where a review or a fix is starting: taken before the first await, so two presses
  *  (a double click, or the panel and the tab) never start two reviewers or two fixing agents. */
 const starting = new Set<string>()
@@ -412,6 +414,8 @@ async function run(orca: OrcaWorkerApi, ws: Workspace, fixRound = 0): Promise<vo
 async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Promise<void> {
   const settings = await readSettings(orca)
   const verifyCommand = settings.verifyCommand
+  // An unsandboxed terminal reviewer gets one prompt: several would open several terminals.
+  const calls = terminalReviewerAgent(settings.reviewerAgent) ? 1 : MAX_REVIEW_CALLS
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
@@ -427,7 +431,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
     const carried = previous?.branch === diff.branch ? previous : null
     const round = (carried?.round ?? 0) + 1
-    const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined)
+    const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined, calls)
     const fresh: Review = {
       schema: SCHEMA,
       workspaceId: ws.id,
@@ -477,14 +481,11 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const job = async (): Promise<void> => {
     // Narrowed only for the re-check after a fix, and only if the last review finished:
     // "Review again" and a retry after a failure read the whole change.
-    const prompt = reviewPrompt(
-      started,
-      instructions,
-      fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined,
-      memory
-    )
+    const lastHunks = fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined
+    const parts = reviewParts(started, lastHunks, calls)
+    const prompt = (part: number): string => reviewPrompt(started, instructions, lastHunks, memory, calls, part)
     const terminalAgent = terminalReviewerAgent(settings.reviewerAgent)
-    let outcome: { reply: string } | { error: string }
+    let outcome: { reply: string } | { replies: (string | undefined)[]; overall?: string } | { error: string }
     try {
       // An unsandboxed agent must not read code someone else wrote to steer it.
       if (terminalAgent && !started.pr && !(await branchHasNoPr(ws.path)))
@@ -495,13 +496,17 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
         throw new Error(
           `terminal:${terminalAgent} is not read-only, so it is refused for ${prNoun(started.pr)} ${prRef(started.pr)} by ${started.pr.author || 'another author'}. Choose a read-only reviewer.`
         )
-      const reply = terminalAgent
-        ? await askOrcaTerminalReviewer(orca, ws, prompt, terminalAgent, {
-            model: settings.model,
-            effort: settings.reviewerEffort
-          })
-        : await askReviewer(ws.path, prompt, settings.model, settings.reviewerAgent)
-      outcome = { reply }
+      if (parts.length > 1)
+        outcome = await reviewInParts(orca, ws, started, parts, prompt, (text) => askReviewer(ws.path, text, settings.model, settings.reviewerAgent))
+      else
+        outcome = {
+          reply: terminalAgent
+            ? await askOrcaTerminalReviewer(orca, ws, prompt(0), terminalAgent, {
+                model: settings.model,
+                effort: settings.reviewerEffort
+              })
+            : await askReviewer(ws.path, prompt(0), settings.model, settings.reviewerAgent)
+        }
     } catch (e) {
       outcome = { error: message(e) }
     }
@@ -517,9 +522,10 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
         findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f))
       })
       let next: Review
-      if ('reply' in outcome) {
+      if (!('error' in outcome)) {
         try {
-          next = { ...applyReply(now, outcome.reply), state: 'ready' as const }
+          const reviewed = 'reply' in outcome ? applyReply(now, outcome.reply) : mergeReplies(now, parts, outcome.replies, outcome.overall)
+          next = { ...reviewed, state: 'ready' as const }
         } catch (e) {
           next = failedReview(message(e))
         }
@@ -561,6 +567,47 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
         running.delete(ws.id)
       })
   )
+}
+
+/**
+ * Reads a diff too big for one prompt in parts, two reviewer calls at a time. A failed part is left
+ * undefined and the rest go on; only when every part fails does the review fail. When several parts
+ * answered, one more short call writes the overall summary from theirs.
+ */
+async function reviewInParts(
+  orca: OrcaWorkerApi,
+  ws: Workspace,
+  started: Review,
+  parts: readonly string[][],
+  prompt: (part: number) => string,
+  ask: (prompt: string) => Promise<string>
+): Promise<{ replies: (string | undefined)[]; overall?: string }> {
+  const replies: (string | undefined)[] = parts.map(() => undefined)
+  const errors: string[] = []
+  let next = 0
+  const lane = async (): Promise<void> => {
+    for (let part = next++; part < parts.length; part = next++) {
+      progress.set(ws.id, `Reviewing part ${part + 1} of ${parts.length}`)
+      orca.panels.post('review.changed', { workspaceId: ws.id })
+      replies[part] = await ask(prompt(part)).catch((e: unknown) => {
+        errors.push(message(e))
+        orca.log(`review of ${ws.name}, part ${part + 1}: ${message(e)}`)
+        return undefined
+      })
+    }
+  }
+  try {
+    await Promise.all([lane(), lane()])
+  } finally {
+    progress.delete(ws.id)
+  }
+  if (errors.length === parts.length) throw new Error(errors[0])
+  if (parts.length - errors.length < 2) return { replies }
+  // Unusable part replies or a failed summary call leave the parts' own summaries.
+  const overall = await Promise.resolve()
+    .then(() => ask(overviewPrompt(mergeReplies(started, parts, replies))))
+    .catch(() => undefined)
+  return { replies, overall }
 }
 
 async function fix(
@@ -940,6 +987,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...(r.pr ? { pr: r.pr } : {}),
         ...(r.verification ? { verification: r.verification } : {}),
         ...(r.coverage ? { coverage: r.coverage } : {}),
+        ...(progress.has(ws.id) ? { progress: progress.get(ws.id) } : {}),
         phase: phaseOf(r)
       }
     }
