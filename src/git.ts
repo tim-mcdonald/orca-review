@@ -98,6 +98,13 @@ export const exec = {
 
 export const firstLine = (s: string): string => s.trim().split('\n')[0] ?? ''
 
+/** Orca's own CLI: where Orca says it is, else inside the macOS app the worker runs in, else on PATH. */
+export const ORCA = process.env.ORCA_CLI_BIN_DIR
+  ? join(process.env.ORCA_CLI_BIN_DIR, 'orca')
+  : process.platform === 'darwin' && process.execPath.includes('.app/')
+    ? `${process.execPath.split('.app/')[0]}.app/Contents/Resources/bin/orca`
+    : 'orca'
+
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const r = await exec.run('git', ['-c', 'core.quotepath=off', ...args], { cwd })
   if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${firstLine(r.stderr) || `exit ${r.code}`}`)
@@ -108,10 +115,6 @@ const resolves = async (cwd: string, ref: string): Promise<boolean> =>
   (await exec.run('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd })).code === 0
 
 /** A leading dash would be read by git as an option; a forge or a config file can name any string. */
-export const assertRef = (ref: string): string => {
-  if (ref.startsWith('-') || /[\0\r\n]/.test(ref)) throw new Error(`"${ref}" is not a usable branch name`)
-  return ref
-}
 const safeRef = (ref: string | undefined): boolean => !!ref && !ref.startsWith('-') && !/[\0\r\n]/.test(ref)
 
 /** `prefer`: the branch the pull request merges into, used when the person set none and it is here. */
@@ -123,7 +126,7 @@ async function baseRef(cwd: string, setting: string, prefer?: string): Promise<s
   }
   const head = await exec.run('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   for (const ref of [prefer, head.stdout.trim(), 'origin/main', 'origin/master', 'main', 'master'])
-    if (safeRef(ref) && (await resolves(cwd, assertRef(ref as string)))) return ref as string
+    if (safeRef(ref) && (await resolves(cwd, ref as string))) return ref as string
   throw new Error('No base branch found: set one in Settings, Plugins, Review Loop')
 }
 

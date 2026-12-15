@@ -86,7 +86,8 @@ test('falls back to the Orca CLI for installed agents on older hosts', async () 
         launch: { surfaces: ['terminal'], model: 'none', effort: false, modelCatalog: 'none' }
       }
     ])
-    assert.deepEqual(commands[0], ['orca', 'agent', 'installed', '--worktree', 'path:/repo', '--json'])
+    assert.ok(commands[0][0].endsWith('orca'))
+    assert.deepEqual(commands[0].slice(1), ['agent', 'installed', '--worktree', 'path:/repo', '--json'])
   } finally {
     exec.run = realRun
   }

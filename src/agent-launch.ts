@@ -1,7 +1,7 @@
 // Agent catalog reads and launch preferences. Newer Orcas expose them through the plugin host API;
 // the CLI can still answer the installed-agent list on older hosts, but not launch preferences.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { exec } from './git'
+import { exec, ORCA } from './git'
 
 export type AgentCatalogEntry = {
   id: string
@@ -57,7 +57,7 @@ async function readCliAgentCatalog(workspacePath: string): Promise<AgentCatalogE
   const cached = cliCatalogCache.get(workspacePath)
   if (cached && Date.now() - cached.at < 60_000) return cached.agents
   const answer = await exec
-    .run('orca', ['agent', 'installed', '--worktree', `path:${workspacePath}`, '--json'], { timeoutMs: 15_000 })
+    .run(ORCA, ['agent', 'installed', '--worktree', `path:${workspacePath}`, '--json'], { timeoutMs: 15_000 })
     .catch(() => null)
   if (!answer || answer.code !== 0) {
     cliCatalogCache.set(workspacePath, { at: Date.now(), agents: null })

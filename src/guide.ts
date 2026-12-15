@@ -1,5 +1,6 @@
 // What the reviewer agent is asked and how its reply becomes a review. Pure: no git, no Orca.
 import { newLines } from './diff'
+import { isObj, plural } from './integrity'
 import type { Finding, Group, Hunk, Phase, PullRequest, Review, ReviewCoverage, RiskLevel, Severity, VerificationStep } from './protocol'
 
 /** Diff text the prompt carries; hunks past it are named, and the agent reads those files itself. */
@@ -18,8 +19,6 @@ function randomHex(): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const text = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
 
@@ -405,7 +404,6 @@ export function prText(pr: PullRequest): string {
     .join(', ')
 }
 
-const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
 const where = (f: Finding): string => (f.line ? `${f.file}:${f.line}` : f.file)
 
 const RAISED_AGAIN = 'Raised again after it was marked fixed.'

@@ -6,10 +6,10 @@ import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/pr
 import { join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseDiff } from './diff'
-import { canonicalJson, integrityStorageKey } from './integrity'
+import { canonicalJson, integrityStorageKey, isObj, plural } from './integrity'
 import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
 import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
-import { askReviewer } from './reviewer'
+import { askReviewer, withReviewerMirror } from './reviewer'
 import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewParts, reviewPrompt, type DismissedPattern } from './guide'
 import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
@@ -79,7 +79,6 @@ const rememberAgentReport = (key: string, state: 'working' | 'blocked' | 'waitin
 const submitting = new Set<string>()
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
-const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
 
 async function readSettings(orca: OrcaWorkerApi) {
   const all = await orca.settings.get()
@@ -116,7 +115,6 @@ async function workspaceOf(orca: OrcaWorkerApi, id?: string): Promise<Workspace>
   return { id: ws.id, name: ws.name, path: ws.path }
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const isStr = (v: unknown): v is string => typeof v === 'string'
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean'
@@ -419,6 +417,11 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const found = await loadPr(ws.path, true)
   // A pull request is reviewed against the branch it merges into, which is not always the default one.
   const diff = await collectDiff(ws.path, settings.baseBranch, found ? `origin/${found.pr.base}` : undefined)
+  // The command runs the repo's code unsandboxed: only on a pull request read now and the person's own,
+  // or a branch the forges positively say has none. A pull request saved by an earlier review is not proof.
+  const verify = !!verifyCommand && (found ? found.pr.mine : await branchHasNoPr(ws.path))
+  if (verifyCommand && !verify)
+    orca.log(`verification in ${ws.name}: skipped, ${found ? `the code is from ${found.pr.author || 'another author'}'s ${prNoun(found.pr)}` : 'the pull request lookup failed'}`)
   const parsed = parseDiff(diff.patch)
   const files = [...parsed.files, ...diff.excluded]
   const hunks = parsed.hunks
@@ -452,9 +455,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
       groups: [],
       findings: carried?.findings ?? [],
       coverage,
-      ...(verifyCommand
-        ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now() } }
-        : {}),
+      ...(verify ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: Date.now() } } : {}),
       nextFinding: carried?.nextFinding ?? 1
     }
     // Only threads that were read: a failed read must not pass for "all resolved".
@@ -497,7 +498,9 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
           `terminal:${terminalAgent} is not read-only, so it is refused for ${prNoun(started.pr)} ${prRef(started.pr)} by ${started.pr.author || 'another author'}. Choose a read-only reviewer.`
         )
       if (parts.length > 1)
-        outcome = await reviewInParts(orca, ws, started, parts, prompt, (text) => askReviewer(ws.path, text, settings.model, settings.reviewerAgent))
+        outcome = await withReviewerMirror(ws.path, settings.reviewerAgent, (mirror) =>
+          reviewInParts(orca, ws, started, parts, prompt, (text) => askReviewer(ws.path, text, settings.model, settings.reviewerAgent, mirror))
+        )
       else
         outcome = {
           reply: terminalAgent
@@ -926,7 +929,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (review.state === 'reviewing') throw new Error('Wait for the review to finish before submitting')
       if (review.state !== 'ready') throw new Error('Review this workspace again before submitting')
       if (pr.state !== 'open' && pr.state !== 'draft') throw new Error(`The ${prNoun(pr)} ${prRef(pr)} is ${pr.state}`)
-      if (pr.mine && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
+      if (pr.mine && !pr.gitlab && event !== 'COMMENT') throw new Error('GitHub takes only comments on your own pull request')
       const chosen = postable(review).filter((f) => Array.isArray(ids) && ids.includes(f.id))
       const words = String(body ?? '').slice(0, 20_000)
       const draft = reviewDraft(review, words, chosen)
@@ -1066,6 +1069,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                     ...now,
                     state: 'error',
                     error: 'The review was interrupted: review again',
+                    findings: now.findings.map((f) => (f.status === 'fixing' ? { ...f, status: 'open' as const } : f)),
                     ...(verification ? { verification } : {})
                   }
                 : { ...now, ...(verification ? { verification } : {}) }

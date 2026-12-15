@@ -63,8 +63,8 @@ export function parseDiff(patch: string): { files: FileDiff[]; hunks: Hunk[] } {
       file.status = 'renamed'
       file.from = line.slice(12)
     } else if (line.startsWith('rename to ')) file.path = line.slice(10)
-    else if (line.startsWith('+++ b/')) file.path = line.slice(6)
-    else if (line.startsWith('--- a/') && file.status === 'deleted') file.path = line.slice(6)
+    else if (line.startsWith('+++ b/')) file.path = line.slice(6).replace(/\t$/, '')
+    else if (line.startsWith('--- a/') && file.status === 'deleted') file.path = line.slice(6).replace(/\t$/, '')
     else if (line.startsWith('Binary files ') || line === 'GIT binary patch') file.skipped = 'binary'
   }
 

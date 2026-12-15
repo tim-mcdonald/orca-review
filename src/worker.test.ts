@@ -734,6 +734,7 @@ test('runs objective verification and remembers dismissals across manual reviews
       verifications++
       return { code: 0, stdout: '12 tests passed', stderr: '' }
     }
+    if (cmd === 'gh') return NO_PR
     if (cmd !== 'claude') return NONE
     prompts.push(options?.input ?? '')
     const first = reviews++ === 0
@@ -786,6 +787,73 @@ test('runs objective verification and remembers dismissals across manual reviews
   }
 })
 
+
+test('does not run the verify command for someone else pull request', async () => {
+  const dir = repo()
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString().trim()
+  git('add', '.')
+  git('commit', '-qm', 'change')
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const ok = (value: unknown) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' })
+  let verifications = 0
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd === '/bin/sh') return verifications++, ok({})
+    if (cmd.endsWith('orca')) return ok({ result: { worktree: { linkedItems: [] } } })
+    if (args[0] === 'pr')
+      return ok({ number: 7, title: 'Feature', url: 'https://github.com/acme/api/pull/7', state: 'OPEN', isDraft: false, baseRefName: 'main', headRefOid: git('rev-parse', 'HEAD'), reviewDecision: '', author: { login: 'mallory' }, statusCheckRollup: [] })
+    if (args[1] === 'user') return ok({ login: 'me' })
+    if (args[1] === 'graphql') return ok({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } })
+    if (cmd === 'claude') return ok({ type: 'result', result: JSON.stringify({ summary: 'Adds b.', groups: [], findings: [] }) })
+    return NONE
+  }
+  const host = mockHost({
+    settings: { verifyCommand: 'npm test' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': wsList(dir),
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  } as Parameters<typeof mockHost>[0])
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    assert.equal(read().state, 'ready')
+    assert.equal(read().verification, undefined)
+    assert.equal(verifications, 0)
+    await worker.deactivate()
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('after a restart fixing findings of an interrupted review go back to open', async () => {
+  let storage: Record<string, JsonValue> = {}
+  let dir = ''
+  await withReview({}, async (ctx) => {
+    ctx.resign((r) => {
+      r.state = 'reviewing'
+      r.findings = [{ ...(r.findings as Record<string, unknown>[])[0], status: 'fixing' }]
+    })
+    storage = ctx.host.data().storage as Record<string, JsonValue>
+    dir = ctx.dir
+  })
+  const host = mockHost({
+    storage,
+    results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] }, 'workspace.list': wsList(dir), 'editor.open': { opened: true }, 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } }
+  } as Parameters<typeof mockHost>[0])
+  const worker = await mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 100))
+  await main.settled()
+  const review = JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  assert.equal(review.state, 'error')
+  assert.deepEqual(review.findings.map((f) => f.status), ['open'])
+  await worker.deactivate()
+})
 
 test('runs any Orca agent through the explicit terminal reviewer backend', async () => {
   const dir = repo()
