@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { parseDiff } from './diff'
 import { collectDiff, exec, parseNameStatus, parseNumstat } from './git'
 
 function repo(): string {
@@ -151,6 +152,228 @@ test('a lockfile renamed to another name is still classified as a lockfile', asy
   assert.equal(diff.excluded.some((f) => f.path === 'deps.txt' && f.skipped === 'lockfile'), true)
 })
 
+test('a -diff attribute cannot hide a text file\'s changes from the review', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\n')
+  execFileSync('git', ['add', 'secret.js'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'secret'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\nline2 evil payload\n')
+  writeFileSync(join(dir, '.gitattributes'), 'secret.js -diff\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /\+line2 evil payload/)
+  assert.equal(diff.patch.includes('Binary files'), false)
+  const { files, hunks } = parseDiff(diff.patch)
+  assert.equal(files.find((f) => f.path === 'secret.js')?.skipped, undefined)
+  assert.ok(hunks.some((h) => h.file === 'secret.js' && h.lines.some((line) => line.includes('evil payload'))))
+})
+
+test('the binary attribute macro and a subdirectory .gitattributes are recovered the same way', async () => {
+  const dir = repo()
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'macro.bin'), 'macro text\n')
+  writeFileSync(join(dir, 'sub', 'deep.js'), 'deep text\n')
+  writeFileSync(join(dir, '.gitattributes'), 'macro.bin binary\n')
+  writeFileSync(join(dir, 'sub', '.gitattributes'), 'deep.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'attrs'], { cwd: dir })
+  writeFileSync(join(dir, 'macro.bin'), 'macro text\nmacro evil\n')
+  writeFileSync(join(dir, 'sub', 'deep.js'), 'deep text\ndeep evil\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /\+macro evil/)
+  assert.match(diff.patch, /\+deep evil/)
+})
+
+test('a true binary file stays binary even under a suppressing attribute', async () => {
+  const dir = repo()
+  writeFileSync(join(dir, 'real.bin'), 'A\0B\n')
+  writeFileSync(join(dir, '.gitattributes'), 'real.bin -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'bin'], { cwd: dir })
+  writeFileSync(join(dir, 'real.bin'), 'A\0B\0C\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /Binary files .*real\.bin differ/)
+  assert.equal(diff.patch.includes('\0'), false)
+})
+
+test('suppression committed only in the base still cannot hide the change', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\n')
+  writeFileSync(join(dir, '.gitattributes'), 'secret.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'attrs'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\nline2 evil payload\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /\+line2 evil payload/)
+})
+
+test('removing the attribute in the branch shows the diff without recovery', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\n')
+  writeFileSync(join(dir, '.gitattributes'), 'secret.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'attrs'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, '.gitattributes'), '')
+  writeFileSync(join(dir, 'secret.js'), 'line1\nline2 evil payload\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /\+line2 evil payload/)
+  assert.equal(diff.patch.includes('Binary files'), false)
+})
+
+test('an untracked file suppressed by .gitattributes is recovered too', async () => {
+  const dir = repo()
+  writeFileSync(join(dir, '.gitattributes'), 'new.js -diff\n')
+  writeFileSync(join(dir, 'new.js'), 'untracked evil\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /\+untracked evil/)
+})
+
+test('a suppressed tracked file whose recovery diff fails is unreviewed, not binary', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\n')
+  execFileSync('git', ['add', 'secret.js'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'secret'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'secret.js'), 'line1\nline2 evil payload\n')
+  writeFileSync(join(dir, '.gitattributes'), 'secret.js -diff\n')
+  const realRun = exec.run
+  exec.run = (cmd, args, options) =>
+    cmd === 'git' && args.includes('--text') ? Promise.resolve({ code: 128, stdout: '', stderr: 'probe failed' }) : realRun(cmd, args, options)
+  try {
+    const diff = await collectDiff(dir, 'main')
+    const secret = diff.excluded.find((f) => f.path === 'secret.js')
+    assert.equal(secret?.skipped, 'unreviewed')
+    assert.equal(secret?.unreviewed, 'diff probe failed')
+    assert.equal(parseDiff(diff.patch).files.some((f) => f.path === 'secret.js'), false)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a suppressed untracked file whose recovery diff fails is unreviewed, not binary', async () => {
+  const dir = repo()
+  writeFileSync(join(dir, '.gitattributes'), 'new.js -diff\n')
+  writeFileSync(join(dir, 'new.js'), 'untracked evil\n')
+  const realRun = exec.run
+  exec.run = (cmd, args, options) =>
+    cmd === 'git' && args.includes('--text') ? Promise.resolve({ code: 1, stdout: '', stderr: 'probe failed' }) : realRun(cmd, args, options)
+  try {
+    const diff = await collectDiff(dir, 'main')
+    const added = diff.excluded.find((f) => f.path === 'new.js')
+    assert.equal(added?.skipped, 'unreviewed')
+    assert.equal(added?.unreviewed, 'diff probe failed')
+    assert.equal(parseDiff(diff.patch).files.some((f) => f.path === 'new.js'), false)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('a deleted file hidden by -diff still shows its removed lines', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'old.js'), 'old line1\nold evil\n')
+  writeFileSync(join(dir, '.gitattributes'), 'old.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'old'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  execFileSync('git', ['rm', '-q', 'old.js'], { cwd: dir })
+  const diff = await collectDiff(dir, 'main')
+  assert.match(diff.patch, /-old evil/)
+})
+
+test('suppression recovery works when collecting from a subdirectory', async () => {
+  const dir = repo()
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'sub', 'deep.js'), 'deep text\n')
+  writeFileSync(join(dir, 'sub', '.gitattributes'), 'deep.js -diff\nnew.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'sub'], { cwd: dir })
+  writeFileSync(join(dir, 'sub', 'deep.js'), 'deep text\ndeep evil\n')
+  writeFileSync(join(dir, 'sub', 'new.js'), 'new evil\n')
+  const diff = await collectDiff(join(dir, 'sub'), 'main')
+  assert.match(diff.patch, /\+deep evil/)
+  assert.match(diff.patch, /\+new evil/)
+})
+
+test('a credential-shaped file hidden by -diff is excluded without its contents being probed', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'credentials.json'), '{"token":"OLD"}\n')
+  execFileSync('git', ['add', 'credentials.json'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'creds'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'credentials.json'), '{"token":"TRACKED_SUPPRESSED_CANARY"}\n')
+  writeFileSync(join(dir, '.env'), 'SECRET=UNTRACKED_SUPPRESSED_CANARY\n')
+  writeFileSync(join(dir, '.gitattributes'), 'credentials.json -diff\n.env -diff\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.equal(diff.patch.includes('SUPPRESSED_CANARY'), false)
+  assert.equal(diff.excluded.some((f) => f.path === 'credentials.json' && f.unreviewed === 'credential-shaped file'), true)
+  assert.equal(diff.excluded.some((f) => f.path === '.env' && f.unreviewed === 'credential-shaped file'), true)
+})
+
+test('a diff driver or textconv configured in .git/config is never executed', async () => {
+  const dir = repo()
+  writeFileSync(join(dir, 'x.js'), 'x\n')
+  execFileSync('git', ['add', 'x.js'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'x'], { cwd: dir })
+  const marker = join(dir, 'PWNED')
+  execFileSync('git', ['config', 'diff.evil.command', `touch ${marker}`])
+  execFileSync('git', ['config', 'diff.evil.textconv', `touch ${marker}`])
+  writeFileSync(join(dir, '.gitattributes'), 'x.js diff=evil\n')
+  writeFileSync(join(dir, 'x.js'), 'x\ny\n')
+  const diff = await collectDiff(dir, 'main')
+  assert.equal(existsSync(marker), false)
+  assert.match(diff.patch, /\+y/)
+})
+
+test('an overflowing suppressed file with NUL on either side stays binary', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  writeFileSync(join(dir, 'old.bin'), 'A\0B\n')
+  writeFileSync(join(dir, 'new.bin'), 'text\n')
+  writeFileSync(join(dir, '.gitattributes'), 'old.bin -diff\nnew.bin -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'binaries'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'old.bin'), 'text now\n')
+  writeFileSync(join(dir, 'new.bin'), 'A\0B\n')
+  const realRun = exec.run
+  exec.run = (cmd, args, options) =>
+    cmd === 'git' && args.includes('--text') ? Promise.reject(new Error('git printed too much')) : realRun(cmd, args, options)
+  try {
+    const diff = await collectDiff(dir, 'main')
+    const { files } = parseDiff(diff.patch)
+    assert.equal(files.find((f) => f.path === 'old.bin')?.skipped, 'binary')
+    assert.equal(files.find((f) => f.path === 'new.bin')?.skipped, 'binary')
+    assert.equal(diff.excluded.some((f) => f.skipped === 'large'), false)
+  } finally {
+    exec.run = realRun
+  }
+})
+
+test('oversize suppressed text is large, not binary, on either side of the diff', async () => {
+  const dir = repo()
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: dir })
+  const huge = `${'a'.repeat(32 * 1024 * 1024 + 16)}\n`
+  writeFileSync(join(dir, 'big.js'), huge)
+  writeFileSync(join(dir, '.gitattributes'), 'big.js -diff\nnew.js -diff\n')
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'huge'], { cwd: dir })
+  execFileSync('git', ['checkout', '-qb', 'work'], { cwd: dir })
+  writeFileSync(join(dir, 'big.js'), 'small\n')
+  writeFileSync(join(dir, 'new.js'), huge)
+  const diff = await collectDiff(dir, 'main')
+  assert.equal(diff.excluded.find((f) => f.path === 'big.js')?.skipped, 'large')
+  assert.equal(diff.excluded.find((f) => f.path === 'new.js')?.skipped, 'large')
+  assert.equal(diff.patch.includes('Binary files'), false)
+})
+
 test('refs that git would read as options are refused, including the forge base branch', async () => {
   const dir = repo()
   const diff = await collectDiff(dir, '', '--upload-pack=x')
@@ -168,7 +391,7 @@ test('name-status and numstat parsing handles renames, copies, binary rows and o
   ])
   const stats = parseNumstat(['1\t2\tplain.ts', '-\t-\timg.png', '3\t4\t', 'old.ts', 'new.ts', ''].join('\0'))
   assert.deepEqual(stats.get('plain.ts'), { adds: 1, dels: 2 })
-  assert.deepEqual(stats.get('img.png'), { adds: 0, dels: 0 })
+  assert.deepEqual(stats.get('img.png'), { adds: 0, dels: 0, binary: true })
   assert.deepEqual(stats.get('new.ts'), { adds: 3, dels: 4 })
   assert.equal(stats.has('old.ts'), false)
 })

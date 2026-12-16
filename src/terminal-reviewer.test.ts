@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { MAX_REPLY_BYTES, TERMINAL_REVIEWER_PROMPT, askOrcaTerminalReviewer, terminalReviewerAgent, terminalTiming } from './terminal-reviewer'
+import { MAX_REPLY_BYTES, TERMINAL_REVIEWER_PROMPT, askOrcaTerminalReviewer, closeRecordedTerminalReviewers, terminalReviewerAgent, terminalTiming } from './terminal-reviewer'
 
 
 test('the terminal reviewer does not consume a reply while its content is still changing', async () => {
@@ -111,6 +111,42 @@ test('the terminal reviewer refuses an oversized reply', async () => {
     await assert.rejects(askOrcaTerminalReviewer(orca, { id: 'w1', path: dir }, 'p', 'codex'), /larger than/)
   } finally {
     Object.assign(terminalTiming, timing)
+  }
+})
+
+test('the orphan sweep falls back to workspace record keys when storage keys cannot be listed', async () => {
+  for (const mode of ['missing', 'fails']) {
+    const closed: string[] = []
+    const deleted: string[] = []
+    let keysCalls = 0
+    const orca = {
+      host: {
+        has: (method: string) => mode === 'fails' && method === 'storage.keys',
+        call: async (method: string, params: { key?: string; terminalId?: string }) => {
+          if (method === 'storage.keys') {
+            keysCalls++
+            throw new Error('storage down')
+          }
+          if (method === 'workspace.list')
+            return { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: '/repo', branch: 'main', hostId: 'local' }], truncated: false }
+          if (method === 'storage.get') return { value: { terminalId: 't-orphan', workspaceId: 'w1', launchedAt: 1 } }
+          if (method === 'terminal.close') {
+            closed.push(params.terminalId ?? '')
+            return { closed: true }
+          }
+          if (method === 'storage.delete') {
+            deleted.push(params.key ?? '')
+            return { ok: true }
+          }
+          throw new Error(`unexpected ${method}`)
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    await closeRecordedTerminalReviewers(orca)
+    assert.equal(keysCalls, mode === 'fails' ? 1 : 0)
+    assert.deepEqual(closed, ['t-orphan'])
+    assert.deepEqual(deleted, ['reviewer-terminal:w1'])
   }
 })
 

@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "orca-plugin-authoring": {
+      "commit": "49c4dff3fb29d775289dbd46d0660d0ea6c10f2b",
+      "computedHash": "35c1ad1fb83a359f57de2ac4f71e55234654f24afa8de51077289a408ca700fc",
+      "skillPath": "skills/orca-plugin-authoring/SKILL.md",
+      "source": "stablyai/orca",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

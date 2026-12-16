@@ -1,5 +1,6 @@
 // The commands the worker runs: git for the diff, and the reviewer agent.
 import { spawn } from 'node:child_process'
+import { createReadStream } from 'node:fs'
 import { appendFile, lstat, mkdir, readFile, readlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { LOCKFILE, MAX_CHANGED_LINES } from './diff'
@@ -139,6 +140,8 @@ type TrackedChange = {
   status: FileDiff['status']
   adds: number
   dels: number
+  /** Numstat showed `- -`: git treats the file as binary for diffing, by content or by attribute. */
+  binary?: boolean
 }
 
 export type Collected = {
@@ -175,17 +178,19 @@ export function parseNameStatus(raw: string): TrackedChange[] {
 }
 
 /** Numstat is NUL-safe too; a rename has an empty path field, then its old and new paths. */
-export function parseNumstat(raw: string): Map<string, { adds: number; dels: number }> {
+export function parseNumstat(raw: string): Map<string, { adds: number; dels: number; binary?: boolean }> {
   const parts = raw.split('\0')
   if (parts.at(-1) === '') parts.pop()
-  const out = new Map<string, { adds: number; dels: number }>()
+  const out = new Map<string, { adds: number; dels: number; binary?: boolean }>()
   for (let i = 0; i < parts.length;) {
     const first = parts[i++]
     if (!first) continue
     const one = first.indexOf('\t')
     const two = first.indexOf('\t', one + 1)
     if (one < 0 || two < 0) continue
-    const stat = { adds: number(first.slice(0, one)), dels: number(first.slice(one + 1, two)) }
+    const addsText = first.slice(0, one)
+    const delsText = first.slice(one + 1, two)
+    const stat = { adds: number(addsText), dels: number(delsText), ...(addsText === '-' || delsText === '-' ? { binary: true } : {}) }
     let path = first.slice(two + 1)
     if (!path) {
       i++ // the rename's old path; the entry is keyed by its new one
@@ -253,6 +258,97 @@ async function trackedDiffs(cwd: string, baseSha: string, changes: readonly Trac
   return { patch, excluded }
 }
 
+/** Where the repository is rooted and how far `cwd` sits inside it; `ls-files` paths are cwd-relative, diff paths root-relative. */
+type RepoContext = { top: string; prefix: string }
+
+/** Root-relative paths whose diff a repository attribute suppresses (`diff: unset`), from every attribute source git reads. */
+async function diffUnset(ctx: RepoContext, rootPaths: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>()
+  // Chunk by characters like the pathspec budget: argv length, not path count, is the OS limit.
+  const chunks: string[][] = []
+  let chunk: string[] = []
+  let size = 0
+  for (const path of rootPaths) {
+    if (chunk.length && size + path.length + 1 > MAX_PATHSPEC_ARGS) {
+      chunks.push(chunk)
+      chunk = []
+      size = 0
+    }
+    chunk.push(path)
+    size += path.length + 1
+  }
+  if (chunk.length) chunks.push(chunk)
+  for (const paths of chunks) {
+    const r = await exec
+      .run('git', ['-c', 'core.quotepath=off', 'check-attr', '-z', 'diff', '--', ...paths], { cwd: ctx.top })
+      .catch(() => null)
+    if (!r || r.code !== 0) continue
+    const parts = r.stdout.split('\0')
+    for (let i = 0; i + 2 < parts.length; i += 3)
+      if (parts[i + 1] === 'diff' && parts[i + 2] === 'unset') out.add(parts[i])
+  }
+  return out
+}
+
+type NulScan = 'text' | 'nul' | 'unknown'
+
+/** NUL bytes make git treat a file as binary; their absence means a suppressed diff is still reviewable text. */
+async function fileNulScan(path: string): Promise<NulScan> {
+  const stat = await lstat(path).catch(() => null)
+  if (!stat) return 'unknown'
+  if (stat.isSymbolicLink()) return 'text'
+  if (!stat.isFile()) return 'unknown'
+  try {
+    for await (const chunk of createReadStream(path)) if ((chunk as Buffer).includes(0)) return 'nul'
+    return 'text'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/** Streams the base blob too: collecting it as one string would hit the same output cap being diagnosed. */
+async function blobNulScan(cwd: string, object: string): Promise<NulScan> {
+  const child = spawn('git', ['cat-file', 'blob', object], {
+    cwd,
+    env: { ...process.env, PATH: await terminalPath() },
+    stdio: ['ignore', 'pipe', 'ignore']
+  })
+  return new Promise((done) => {
+    let scan: NulScan = 'text'
+    let bad = false
+    let settled = false
+    const finish = (result: NulScan) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      done(result)
+    }
+    const timer = setTimeout(() => {
+      bad = true
+      child.kill('SIGKILL')
+    }, 10_000)
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (chunk.includes(0)) {
+        scan = 'nul'
+        child.kill('SIGKILL')
+      }
+    })
+    child.on('error', () => finish('unknown'))
+    child.on('close', (code) => finish(scan === 'nul' ? 'nul' : bad || code !== 0 ? 'unknown' : 'text'))
+  })
+}
+
+/** Both sides of an attribute-suppressed change without NUL bytes: its diff overflowed the probe but is text. */
+async function suppressedNulScan(cwd: string, ctx: RepoContext, baseSha: string, change: TrackedChange): Promise<NulScan> {
+  const oldPath = change.status === 'added' ? undefined : (change.from ?? change.path)
+  const newPath = change.status === 'deleted' ? undefined : change.path
+  if (oldPath) {
+    const scan = await blobNulScan(cwd, `${baseSha}:${oldPath}`)
+    if (scan !== 'text') return scan
+  }
+  return newPath ? fileNulScan(join(ctx.top, newPath)) : 'text'
+}
+
 function syntheticSymlinkDiff(path: string, target: string): string | null {
   if (/[\r\n]/.test(path) || /[\r\n]/.test(target)) return null
   return [
@@ -280,14 +376,67 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   const tracked = trackedChanges(statusRaw, statRaw)
   const excluded: FileDiff[] = []
   const reviewable: TrackedChange[] = []
+  const suppressed: TrackedChange[] = []
   for (const change of tracked) {
     const credential = changePaths(change).some(credentialPath)
     const skipped = credential ? 'unreviewed' : changePaths(change).some((p) => LOCKFILE.test(p)) ? 'lockfile' : change.adds + change.dels > MAX_CHANGED_LINES ? 'large' : undefined
     if (skipped) excluded.push(asDiff(change, skipped, credential ? CREDENTIAL_REASON : undefined))
+    else if (change.binary) suppressed.push(change)
     else reviewable.push(change)
   }
 
-  const exclusions = [...new Set(excluded.flatMap((file) => (file.from ? [file.from, file.path] : [file.path])))]
+  // A `-diff`/`binary` attribute makes git report `- -` and show no hunks for ordinary text: find the
+  // attribute-suppressed ones and re-diff them as text, keeping true binaries on the normal path.
+  let contextPromise: Promise<RepoContext> | undefined
+  const context = (): Promise<RepoContext> =>
+    (contextPromise ??= Promise.all([git(cwd, 'rev-parse', '--show-toplevel'), git(cwd, 'rev-parse', '--show-prefix')]).then(
+      ([top, prefix]) => {
+        const trimmed = prefix.trim()
+        return { top: top.trim(), prefix: trimmed ? `${trimmed.replace(/\/+$/, '')}/` : '' }
+      },
+      // Without the root, attribute checks degrade to cwd-relative guesses that can only under-report suppression.
+      () => ({ top: cwd, prefix: '' })
+    ))
+  const unsetPaths = [...new Set(suppressed.flatMap(changePaths))]
+  const unset = unsetPaths.length ? await diffUnset(await context(), unsetPaths).catch(() => new Set<string>()) : new Set<string>()
+  const probeable = suppressed.filter((change) => changePaths(change).some((p) => unset.has(p)))
+  const probeSet = new Set(probeable)
+  const keptBinary = suppressed.filter((change) => !probeSet.has(change))
+  const recovered: { change: TrackedChange; diff: string }[] = []
+  const probeSome = probeable.slice(0, MAX_PIECEMEAL)
+  for (const change of probeable.slice(MAX_PIECEMEAL)) excluded.push(asDiff(change, 'unreviewed', 'collection limit'))
+  for (let at = 0; at < probeSome.length; at += PIECEMEAL_PARALLEL) {
+    const batch = probeSome.slice(at, at + PIECEMEAL_PARALLEL)
+    const results = await Promise.all(
+      batch.map((change) =>
+        exec
+          .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '--text', '-M', baseSha, '--', ...changePaths(change).map(onlySpec)], { cwd })
+          .catch((e: unknown) => e as Error)
+      )
+    )
+    const overflow: TrackedChange[] = []
+    batch.forEach((change, i) => {
+      const r = results[i] as RunResult | Error
+      if (r instanceof Error && r.message.includes('printed too much')) overflow.push(change)
+      else if (r instanceof Error || r.code !== 0 || !r.stdout) excluded.push(asDiff(change, 'unreviewed', 'diff probe failed'))
+      else if (r.stdout.includes('\0')) keptBinary.push(change)
+      else recovered.push({ change, diff: r.stdout })
+    })
+    // A suppressed diff too big to probe is still reviewable text when neither side holds NUL bytes.
+    for (const change of overflow) {
+      const scan = await suppressedNulScan(cwd, await context(), baseSha, change)
+      if (scan === 'text') excluded.push(asDiff(change, 'large'))
+      else if (scan === 'unknown') excluded.push(asDiff(change, 'unreviewed', 'binary probe failed'))
+      else keptBinary.push(change)
+    }
+  }
+
+  const exclusions = [
+    ...new Set([
+      ...excluded.flatMap((file) => (file.from ? [file.from, file.path] : [file.path])),
+      ...recovered.flatMap(({ change }) => changePaths(change))
+    ])
+  ]
   let patch = ''
   try {
     // git diff has no --pathspec-from-file, and one argv entry per excluded file can pass the OS limit
@@ -298,9 +447,13 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   } catch (e) {
     // A huge aggregate diff must not lose every file: collect one change at a time and classify only the overflow.
     if (!(e instanceof Error) || !e.message.includes('printed too much')) throw e
-    const piecemeal = await trackedDiffs(cwd, baseSha, reviewable)
+    const piecemeal = await trackedDiffs(cwd, baseSha, [...reviewable, ...keptBinary])
     patch = piecemeal.patch
     excluded.push(...piecemeal.excluded)
+  }
+  for (const { change, diff } of recovered) {
+    if (patch.length + diff.length > MAX_OUTPUT) excluded.push(asDiff(change, 'unreviewed', 'diff output budget'))
+    else patch = appendPatch(patch, diff)
   }
 
   const untrackedAll = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z'))
@@ -329,7 +482,7 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
     }
     // --no-index exits 1 when the files differ, which they always do here.
     const r = await exec
-      .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', path], { cwd })
+      .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '--no-index', '--', '/dev/null', path], { cwd })
       .catch((e: unknown) => e as Error)
     if (r instanceof Error || r.code > 1 || !r.stdout) {
       const why = r instanceof Error ? r.message : firstLine(r.stderr)
@@ -344,11 +497,33 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
       })
       continue
     }
-    if (patch.length + r.stdout.length > MAX_OUTPUT) {
+    let out = r.stdout
+    // --no-index honors .gitattributes too: a suppressed text file shows only the binary marker.
+    if (/^Binary files /m.test(out)) {
+      const ctx = await context()
+      const rootPath = `${ctx.prefix}${path}`
+      if ((await diffUnset(ctx, [rootPath])).has(rootPath)) {
+        const r2 = await exec
+          .run('git', ['-c', 'core.quotepath=off', 'diff', ...DIFF_FLAGS, '--no-textconv', '--text', '--no-index', '--', '/dev/null', path], { cwd })
+          .catch((e: unknown) => e as Error)
+        if (!(r2 instanceof Error) && r2.code <= 1 && r2.stdout && !r2.stdout.includes('\0')) out = r2.stdout
+        else if (r2 instanceof Error && r2.message.includes('printed too much')) {
+          const scan = await fileNulScan(join(cwd, path))
+          if (scan === 'text') excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'large' })
+          else if (scan === 'unknown')
+            excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'binary probe failed' })
+          if (scan !== 'nul') continue
+        } else if (r2 instanceof Error || r2.code > 1 || !r2.stdout) {
+          excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'diff probe failed' })
+          continue
+        }
+      }
+    }
+    if (patch.length + out.length > MAX_OUTPUT) {
       excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'diff output budget' })
       continue
     }
-    patch = appendPatch(patch, r.stdout)
+    patch = appendPatch(patch, out)
   }
   const dirty = (await git(cwd, 'status', '--porcelain')).trim() !== ''
   return { branch, base, baseSha, headSha, dirty, patch, excluded }

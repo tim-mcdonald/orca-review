@@ -1,6 +1,6 @@
 // The whole loop against a real git repository in a temp folder; only the reviewer agent is faked.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca/host'
@@ -12,6 +12,18 @@ import { canonicalJson } from './integrity'
 import { REVIEW_FILE, type PanelState, type Review } from './protocol'
 import { TERMINAL_REVIEWER_PROMPT, TERMINAL_REVIEWER_REPLY, terminalTiming } from './terminal-reviewer'
 import * as main from './worker'
+
+// The restricted-mode probe is cached once per process and reviews here fake claude at the
+// process level without answering --help, so prime it as a current Claude before any test runs.
+// A test that ever needs the refusal path must call resetClaudeProbe and fake --help itself.
+{
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) =>
+    cmd === 'claude' && args?.[0] === '--help' ? { code: 0, stdout: '  --restricted  Restricted mode', stderr: '' } : realRun(cmd, args, options)
+  const { claudeSupportsRestricted } = await import('./reviewer')
+  await claudeSupportsRestricted()
+  exec.run = realRun
+}
 
 /** What `gh` and Orca's CLI answer where a test fakes no pull request: the tests never reach the network or the running Orca. */
 const NONE = { code: 1, stdout: '', stderr: 'none' }
@@ -308,7 +320,7 @@ test('concurrent dismissals are both remembered', async () => {
   }
 })
 
-test('a re-check that cannot start gives the findings back', async () => {
+test('a re-check that finds the change reverted converges to a clean review', async () => {
   const dir = repo()
   const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
   const reply = { summary: 's', groups: [], findings: [{ severity: 'bug', title: 't', detail: 'd', file: 'b.ts', line: 1 }] }
@@ -340,7 +352,7 @@ test('a re-check that cannot start gives the findings back', async () => {
     await worker.request('review.run', {})
     await main.settled()
     await worker.request('review.fix', {})
-    // The agent reverts everything: the re-check has no diff to start on.
+    // The agent reverts everything: the re-check has no diff left, so it converges instead of erroring.
     execFileSync('git', ['checkout', '-q', 'a.ts'], { cwd: dir })
     rmSync(join(dir, 'b.ts'))
     main.timing.settleMs = 40
@@ -350,12 +362,40 @@ test('a re-check that cannot start gives the findings back', async () => {
     await new Promise((resolve) => setTimeout(resolve, 100))
     await main.settled()
     const review = read()
-    assert.deepEqual([review.state, review.fix, review.findings[0]?.status], ['error', undefined, 'open'])
-    assert.match(review.error ?? '', /No changes against/)
+    assert.deepEqual([review.state, review.fix, review.findings, review.files, review.groups], ['ready', undefined, [], [], []])
+    assert.match(review.summary, /diff is now empty/)
+    // No reviewer call: there was nothing left to ask about.
     assert.equal(asked, 1)
     await worker.deactivate()
   } finally {
     main.timing.settleMs = settleMs
+    exec.run = realRun
+  }
+})
+
+test('the first review of a branch with no changes reports none', async () => {
+  const dir = repo()
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' })
+  git('checkout', '-qf', 'main')
+  git('clean', '-fdq')
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'main', hostId: 'local' }], truncated: false },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await assert.rejects(worker.request('review.run', {}), /No changes against/)
+    assert.equal(existsSync(join(dir, REVIEW_FILE)), false)
+    assert.equal(host.callsOf('editor.open').length, 0)
+    await worker.deactivate()
+  } finally {
     exec.run = realRun
   }
 })
@@ -1512,5 +1552,230 @@ test('after a restart a missing terminal is polled again before a non-working fi
     }
   } finally {
     main.timing.settleMs = settleMs
+  }
+})
+
+test('a worker restart closes the reviewer terminal a dead run left behind', async () => {
+  let storage: Record<string, JsonValue> = {}
+  let dir = ''
+  await withReview({}, async (ctx) => {
+    ctx.resign((r) => {
+      r.state = 'reviewing'
+    })
+    storage = ctx.host.data().storage as Record<string, JsonValue>
+    dir = ctx.dir
+  })
+  // What a crashed terminal-review run leaves behind: its terminal's record in plugin storage.
+  storage['reviewer-terminal:w1'] = { terminalId: 't-orphan', workspaceId: 'w1', launchedAt: 1 }
+  const closed: string[] = []
+  const host = mockHost({
+    storage,
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': wsList(dir),
+      'agents.list': { agents: [] },
+      'terminal.close': (input: { terminalId: string }) => {
+        closed.push(input.terminalId)
+        return { closed: true }
+      },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  } as Parameters<typeof mockHost>[0])
+  const worker = await mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 100))
+  await main.settled()
+  assert.deepEqual(closed, ['t-orphan'])
+  assert.equal((host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'], undefined)
+  const review = JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  assert.equal(review.state, 'error')
+  assert.match(review.error ?? '', /interrupted/)
+  await worker.deactivate()
+})
+
+test('a finished terminal review clears its restart record and closes its terminal once', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
+  const timing = { ...terminalTiming }
+  Object.assign(terminalTiming, { pollMs: 0, stableMs: 0 })
+  const reply = { summary: 'Adds b.', groups: [], findings: [] }
+  const closed: string[] = []
+  let release = false
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': () => {
+        writeFileSync(join(dir, TERMINAL_REVIEWER_REPLY), JSON.stringify(reply))
+        return { terminalId: 't-review' }
+      },
+      // Working until released; then done with the reply already written.
+      'agents.list': () => ({
+        agents: [{ terminalId: 't-review', title: null, agent: 'codex', state: release ? 'done' : 'working', stateStartedAt: 0 }]
+      }),
+      'terminal.close': (input: { terminalId: string }) => {
+        closed.push(input.terminalId)
+        return { closed: true }
+      },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    // The launch is recorded while its reviewer works.
+    for (let n = 0; n < 200 && !host.callsOf('agents.list').length; n++) await new Promise((r) => setTimeout(r, 5))
+    const stored = (host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'] as { terminalId?: string } | undefined
+    assert.equal(stored?.terminalId, 't-review')
+    release = true
+    await main.settled()
+    assert.equal(read().state, 'ready')
+    await worker.deactivate()
+    assert.deepEqual(closed, ['t-review'])
+    assert.equal((host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'], undefined)
+  } finally {
+    Object.assign(terminalTiming, timing)
+    exec.run = realRun
+  }
+})
+
+test('deactivate closes an in-flight terminal reviewer and drops its record', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
+  const timing = { ...terminalTiming }
+  Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
+  const closed: string[] = []
+  let gone = false
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': { terminalId: 't-review' },
+      // Working until the terminal closes; then gone, as a real close looks.
+      'agents.list': () => ({ agents: gone ? [] : [{ terminalId: 't-review', title: null, agent: 'codex', state: 'working', stateStartedAt: 0 }] }),
+      'terminal.close': (input: { terminalId: string }) => {
+        closed.push(input.terminalId)
+        gone = true
+        return { closed: true }
+      },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    for (let n = 0; n < 200 && !host.callsOf('agents.list').length; n++) await new Promise((r) => setTimeout(r, 5))
+    const stored = (host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'] as { terminalId?: string } | undefined
+    assert.equal(stored?.terminalId, 't-review')
+    await worker.deactivate()
+    assert.ok(closed.includes('t-review'))
+    assert.equal((host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'], undefined)
+    // The aborted wait fails the review instead of leaving it "reviewing" forever.
+    await main.settled()
+    assert.equal(read().state, 'error')
+    assert.match(read().error ?? '', /closed/)
+    // Only the reviewer terminal was closed, once by shutdown and once by the aborted wait.
+    assert.deepEqual([...new Set(closed)], ['t-review'])
+  } finally {
+    Object.assign(terminalTiming, timing)
+    exec.run = realRun
+  }
+})
+
+test('deactivate during a pending reviewer launch still closes the terminal it lands', async () => {
+  const dir = repo()
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => (cmd === 'git' ? realRun(cmd, args, options) : cmd === 'gh' ? NO_PR : NONE)
+  const timing = { ...terminalTiming }
+  Object.assign(terminalTiming, { pollMs: 0, stableMs: 0, timeoutMs: 60_000 })
+  const closed: string[] = []
+  let gone = false
+  let release!: (value: { terminalId: string }) => void
+  const gate = new Promise<{ terminalId: string }>((resolve) => (release = resolve))
+  const host = mockHost({
+    settings: { reviewerAgent: 'terminal:codex' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      // The launch answer arrives only after shutdown has already started waiting for it.
+      'agent.launch': () => gate,
+      'agents.list': () => ({ agents: gone ? [] : [{ terminalId: 't-review', title: null, agent: 'codex', state: 'working', stateStartedAt: 0 }] }),
+      'terminal.close': (input: { terminalId: string }) => {
+        closed.push(input.terminalId)
+        gone = true
+        return { closed: true }
+      },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    for (let n = 0; n < 200 && !host.callsOf('agent.launch').length; n++) await new Promise((r) => setTimeout(r, 5))
+    assert.equal(host.callsOf('agent.launch').length, 1)
+    // Shutdown begins while the launch is still unanswered; the answer lands mid-shutdown.
+    const stopping = worker.deactivate()
+    release({ terminalId: 't-review' })
+    await stopping
+    assert.ok(closed.includes('t-review'))
+    assert.equal((host.data().storage as Record<string, unknown>)['reviewer-terminal:w1'], undefined)
+    await main.settled()
+  } finally {
+    Object.assign(terminalTiming, timing)
+    exec.run = realRun
+  }
+})
+
+test('deactivate cancels a pending fix re-check', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  const prompts: string[] = []
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd !== 'claude') return NONE
+    prompts.push(options?.input ?? '')
+    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify({ summary: 's', groups: [], findings: [{ severity: 'bug', title: 't', detail: 'd', file: 'b.ts', line: 1 }] }) }), stderr: '' }
+  }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'agent.launch': { terminalId: 't1' },
+      'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'working', stateStartedAt: 0 }] },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  const settleMs = main.timing.settleMs
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await main.settled()
+    await worker.request('review.fix', {})
+    main.timing.settleMs = 40
+    // The done report schedules the re-check; the shutdown lands before its timer fires.
+    await worker.emit('agent.status.changed', { workspaceId: 'x', workspaceListId: 'w1', paneKey: 'p', terminalId: 't1', receivedAt: 1, state: 'done' })
+    await worker.deactivate()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(prompts.length, 1)
+    assert.equal(read().fix?.terminalId, 't1')
+  } finally {
+    main.timing.settleMs = settleMs
+    exec.run = realRun
   }
 })

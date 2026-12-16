@@ -19,6 +19,16 @@ export const terminalTiming = { pollMs: 1_000, stableMs: 1_000, missingReplyMs: 
 /** A reviewer reply is one JSON object; anything larger is refused rather than read into memory. */
 export const MAX_REPLY_BYTES = 1024 * 1024
 
+/** Where a launched reviewer terminal is recorded so a restarted worker can still close it. */
+const RECORD_PREFIX = 'reviewer-terminal:'
+type ReviewerRecord = { terminalId: string; workspaceId: string; launchedAt: number }
+/** The reviewer terminal each workspace's live review waits on. */
+const inFlight = new Map<string, string>()
+/** Launches still in flight: a shutdown waits for them so their terminals are not missed. */
+const launching = new Set<Promise<unknown>>()
+
+const recordKey = (workspaceId: string): string => `${RECORD_PREFIX}${workspaceId}`
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 export function terminalReviewerAgent(value: string): string | null {
@@ -87,19 +97,102 @@ export async function askOrcaTerminalReviewer(
     throw e
   }
 
-  const { terminalId } = await launchAgentWithPreferences(orca, {
+  const launched = launchAgentWithPreferences(orca, {
     workspaceId: ws.id,
     agent,
     prompt: launchInstructions(agent),
     ...(preferences.model ? { model: preferences.model } : {}),
     ...(preferences.effort ? { effort: preferences.effort } : {})
   })
+  // Track registration, not just the launch: a shutdown waiting on `launching` must not pass
+  // before the terminal is in `inFlight`, or its close sweep would miss it (the finally/await
+  // chain settles later than the raw launch promise, so allSettled would win the race).
+  const registered = (async () => {
+    const { terminalId } = await launched
+    inFlight.set(ws.id, terminalId)
+    // A restart orphans a full-permission agent: leave its id where recovery can still find it.
+    await orca.host
+      .call('storage.set', { key: recordKey(ws.id), value: { terminalId, workspaceId: ws.id, launchedAt: Date.now() } })
+      .catch(() => undefined)
+    return terminalId
+  })()
+  launching.add(registered)
+  let terminalId: string
+  try {
+    terminalId = await registered
+  } finally {
+    launching.delete(registered)
+  }
   try {
     return await awaitReply(orca, ws, agent, terminalId, replyFile)
   } finally {
     // The reviewer is not read-only: do not leave it running after a reply, failure or timeout.
     await orca.host.call('terminal.close', { terminalId }).catch(() => undefined)
+    if (inFlight.get(ws.id) === terminalId) inFlight.delete(ws.id)
+    const key = recordKey(ws.id)
+    const record = await readRecord(orca, key)
+    // Only this terminal's own record: a newer review may have written its own meanwhile.
+    if (record?.terminalId === terminalId) await orca.host.call('storage.delete', { key }).catch(() => undefined)
   }
+}
+
+async function readRecord(orca: OrcaWorkerApi, key: string): Promise<ReviewerRecord | null> {
+  const value = (await orca.host.call('storage.get', { key }).catch(() => null))?.value
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  if (typeof record.terminalId !== 'string' || !record.terminalId) return null
+  return {
+    terminalId: record.terminalId,
+    workspaceId: typeof record.workspaceId === 'string' ? record.workspaceId : '',
+    launchedAt: typeof record.launchedAt === 'number' ? record.launchedAt : 0
+  }
+}
+
+/** Best-effort close of one recorded reviewer terminal; its record goes only while it still names that terminal. */
+async function closeRecorded(orca: OrcaWorkerApi, key: string): Promise<void> {
+  const record = await readRecord(orca, key)
+  // A terminal this worker still waits on belongs to a live review, not a dead one.
+  if (!record || inFlight.get(key.slice(RECORD_PREFIX.length)) === record.terminalId) return
+  await orca.host.call('terminal.close', { terminalId: record.terminalId }).catch(() => undefined)
+  // A newer review may have recorded its own terminal meanwhile.
+  const now = await readRecord(orca, key)
+  if (now?.terminalId === record.terminalId) await orca.host.call('storage.delete', { key }).catch(() => undefined)
+}
+
+/** Record keys the sweep can still find when key listing is unavailable: one per open workspace. */
+async function reviewerRecordKeys(orca: OrcaWorkerApi): Promise<string[]> {
+  if (orca.host.has('storage.keys')) {
+    const listed = await orca.host
+      .call('storage.keys')
+      .then(({ keys }) => keys.filter((key) => key.startsWith(RECORD_PREFIX)))
+      .catch(() => null)
+    if (listed) return listed
+  }
+  const { workspaces } = await orca.host.call('workspace.list')
+  return workspaces.map((w) => recordKey(w.id))
+}
+
+/** Closes reviewer terminals earlier worker runs recorded and had not finished. */
+export async function closeRecordedTerminalReviewers(orca: OrcaWorkerApi): Promise<void> {
+  await Promise.all((await reviewerRecordKeys(orca)).map((key) => closeRecorded(orca, key)))
+}
+
+/** Worker shutdown: close the reviewer terminals this run launched, then sweep records older runs left. */
+export async function closeInFlightTerminalReviewers(orca: OrcaWorkerApi | undefined): Promise<void> {
+  if (!orca) return
+  // A launch still in flight registers its terminal a moment later; wait for those first.
+  await Promise.allSettled([...launching])
+  const live = [...inFlight]
+  inFlight.clear()
+  await Promise.all(
+    live.map(async ([workspaceId, terminalId]) => {
+      await orca.host.call('terminal.close', { terminalId }).catch(() => undefined)
+      const key = recordKey(workspaceId)
+      const record = await readRecord(orca, key)
+      if (record?.terminalId === terminalId) await orca.host.call('storage.delete', { key }).catch(() => undefined)
+    })
+  )
+  await closeRecordedTerminalReviewers(orca)
 }
 
 async function awaitReply(orca: OrcaWorkerApi, ws: { id: string }, agent: string, terminalId: string, replyFile: string): Promise<string> {

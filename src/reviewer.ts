@@ -1,7 +1,8 @@
 // Headless reviewer backends. The review contract is agent-independent; each adapter owns only
 // invocation, read-only restriction and output decoding for one CLI.
+import { randomBytes } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -108,6 +109,25 @@ async function temporary<T>(files: Record<string, string>, run: (dir: string) =>
   }
 }
 
+// Rename publishes a complete file: a reviewer starting mid-write must never read half a hook.
+async function writeAtomic(file: string, text: string): Promise<void> {
+  const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
+  try {
+    await writeFile(tmp, text, { encoding: 'utf8', flag: 'wx' })
+    await rename(tmp, file)
+  } catch (e) {
+    await rm(tmp, { force: true })
+    throw e
+  }
+}
+
+// agy and devin enforce read-only confinement with a POSIX shell PreToolUse hook; where it
+// cannot run, both CLIs fail open and silently restore the tool surface it removes.
+function posixHookRequired(agent: string): void {
+  if (process.platform !== 'win32') return
+  throw new Error(`${agent} reviewer needs a POSIX shell hook for read-only and network confinement, which cannot run on Windows; choose pi, opencode, claude or terminal:<agent> instead`)
+}
+
 function failed(agent: string, r: RunResult, detail = ''): Error {
   return new Error(`${agent} failed: ${firstLine(detail || r.stderr) || `exit ${r.code}`}`)
 }
@@ -196,7 +216,7 @@ const CLAUDE_REVIEWER_SETTINGS = {
 }
 
 let restrictedSupport: Promise<boolean> | undefined
-/** Older Claude releases lack --restricted and reject it; probe once and fall back to the settings-source path. */
+/** Older Claude releases lack --restricted; the reviewer refuses them rather than silently widening the tool surface. */
 export const claudeSupportsRestricted = (): Promise<boolean> =>
   (restrictedSupport ??= exec
     .run('claude', ['--help'], { timeoutMs: 30_000 })
@@ -207,7 +227,10 @@ export const resetClaudeProbe = (): void => {
 }
 
 async function askClaude(cwd: string, prompt: string, model: string): Promise<string> {
-  const restricted = await claudeSupportsRestricted()
+  // --restricted (Claude Code 2.1.248+) is the confinement boundary: without it the
+  // allowedTools/settings-sources fallback cannot keep user and project config out.
+  if (!(await claudeSupportsRestricted()))
+    throw new Error('claude reviewer requires Claude Code 2.1.248 or newer (--restricted); upgrade claude or choose another reviewer agent')
   const r = await exec.run(
     'claude',
     [
@@ -220,8 +243,8 @@ async function askClaude(cwd: string, prompt: string, model: string): Promise<st
       '--permission-mode',
       'dontAsk',
       // Restricted mode confines the built-in file tools and ignores user/project customization;
-      // the explicit settings below still load. Older versions get the equivalent allow list and sources.
-      ...(restricted ? ['--restricted'] : ['--allowedTools', READ_ONLY_TOOLS, '--setting-sources', 'user']),
+      // the explicit settings below still load.
+      '--restricted',
       '--strict-mcp-config',
       '--settings',
       JSON.stringify(CLAUDE_REVIEWER_SETTINGS),
@@ -355,32 +378,36 @@ export const OPENCODE_REVIEWER_CONFIG = {
   }
 }
 
-async function askOpencode(cwd: string, prompt: string, model: string): Promise<string> {
-  const r = await exec.run(
-    'opencode',
-    [
-      'run',
-      '--standalone',
-      '--format',
-      'json',
-      '--archived',
-      '--agent',
-      'reviewloop',
-      ...(model ? ['--model', model] : [])
-    ],
-    {
-      cwd,
-      input: prompt,
-      timeoutMs: 20 * 60_000,
-      // Inline configuration outranks project .opencode files, so the reviewed tree cannot
-      // redefine the reviewer or loosen its permissions.
-      env: {
-        OPENCODE_CONFIG_CONTENT: JSON.stringify(OPENCODE_REVIEWER_CONFIG),
-        OPENCODE_DISABLE_PROJECT_CONFIG: '1'
+async function askOpencode(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
+  return temporary({}, async (dir) => {
+    const r = await exec.run(
+      'opencode',
+      [
+        'run',
+        '--standalone',
+        '--format',
+        'json',
+        '--archived',
+        '--agent',
+        'reviewloop',
+        ...(model ? ['--model', model] : [])
+      ],
+      {
+        // A repository symlink must not become a read path outside the workspace, so the
+        // reviewer runs in the same filtered mirror as agy and devin.
+        cwd: mirror ?? (await shadowWorkspace(cwd, dir)),
+        input: prompt,
+        timeoutMs: 20 * 60_000,
+        // Inline configuration outranks project .opencode files, so the reviewed tree cannot
+        // redefine the reviewer or loosen its permissions.
+        env: {
+          OPENCODE_CONFIG_CONTENT: JSON.stringify(OPENCODE_REVIEWER_CONFIG),
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1'
+        }
       }
-    }
-  )
-  return opencodeReply(r)
+    )
+    return opencodeReply(r)
+  })
 }
 
 export function agyReviewerSettings(shadow: string) {
@@ -391,14 +418,186 @@ export function agyReviewerSettings(shadow: string) {
     permissions: {
       // A directory target covers what is under it; outside paths have no allow rule and non-workspace access is off.
       allow: [`read_file(${shadow})`],
-      deny: ['write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)', 'unsandboxed(*)']
+      deny: ['write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)', 'unsandboxed(*)']
     }
   }
 }
 
+// POSIX awk is part of the same shell baseline as the hook itself. This tokenizer keeps
+// JSON strings opaque while preserving enough structure to read one exact object path;
+// unlike a grep for adjacent keys, neither field order nor lookalike keys inside arguments can
+// change the answer, and duplicate or malformed input yields no name so the caller denies.
+const HOOK_JSON_KEY_EXTRACT = String.raw`json_key() {
+  awk -v outer="$1" -v keyname="$2" '
+function unquote(t) {
+  return substr(t, 2, length(t) - 2)
+}
+function stringok(t) {
+  return t ~ stringpat
+}
+function scalarok(t) {
+  return t == "true" || t == "false" || t == "null" || t ~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/
+}
+function parse_value(path,  t) {
+  if (ti > nt) {
+    bad = 1
+    return
+  }
+  t = tok[ti++]
+  if (t == "{") {
+    parse_object(path)
+    return
+  }
+  if (t == "[") {
+    parse_array(path)
+    return
+  }
+  if (substr(t, 1, 1) == "\"") {
+    if (!stringok(t)) {
+      bad = 1
+      return
+    }
+    if (path == want) {
+      found++
+      value = unquote(t)
+    }
+    return
+  }
+  if (!scalarok(t)) bad = 1
+}
+function parse_object(path,  key,child) {
+  if (ti <= nt && tok[ti] == "}") {
+    ti++
+    return
+  }
+  while (!bad) {
+    if (ti > nt || substr(tok[ti], 1, 1) != "\"" || !stringok(tok[ti])) {
+      bad = 1
+      return
+    }
+    key = unquote(tok[ti++])
+    if (ti > nt || tok[ti++] != ":") {
+      bad = 1
+      return
+    }
+    child = path == "" ? key : path "\n" key
+    parse_value(child)
+    if (bad || ti > nt) {
+      bad = 1
+      return
+    }
+    if (tok[ti] == ",") {
+      ti++
+    } else if (tok[ti] == "}") {
+      ti++
+      return
+    } else {
+      bad = 1
+      return
+    }
+  }
+}
+function parse_array(path) {
+  if (ti <= nt && tok[ti] == "]") {
+    ti++
+    return
+  }
+  while (!bad) {
+    parse_value(path "\n[]")
+    if (bad || ti > nt) {
+      bad = 1
+      return
+    }
+    if (tok[ti] == ",") {
+      ti++
+    } else if (tok[ti] == "]") {
+      ti++
+      return
+    } else {
+      bad = 1
+      return
+    }
+  }
+}
+BEGIN {
+  stringpat = "^\"([^\"\\\\[:cntrl:]]|\\\\([\"\\\\/bfnrt]|u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]))*\"$"
+  want = outer == "" ? keyname : outer "\n" keyname
+}
+{
+  s = s $0 "\n"
+}
+END {
+  gsub(/("([^"\\[:cntrl:]]|\\.)*"|[][{},:])/, "\n&\n", s)
+  np = split(s, pieces, "\n")
+  for (p = 1; p <= np; p++) {
+    line = pieces[p]
+    sub(/^[ \t\r]+/, "", line)
+    sub(/[ \t\r]+$/, "", line)
+    if (line != "") tok[++nt] = line
+  }
+  ti = 1
+  found = 0
+  bad = 0
+  parse_value("")
+  if (bad || ti <= nt || found != 1) exit 1
+  print value
+}
+'
+}
+`
+
+// agy's permission engine covers only eight actions; web search, URL reads, image
+// generation, workflows, scheduling, subagents, browser and MCP-resource tools have
+// no permission action at all, so permissions alone cannot confine them. A workspace
+// PreToolUse hook is the positive allowlist: it sees every tool call (plugins and
+// subagents included), denies anything not explicitly read-only, and fails closed
+// when the payload cannot be parsed. Allowed tools still pass through the permission
+// rules above, so read_file stays confined to the mirror. Workspace hooks fail open
+// if the command itself cannot run, which is why the permission denies remain.
+export const AGY_REVIEWER_HOOK = String.raw`#!/bin/sh
+payload=$(cat)
+${HOOK_JSON_KEY_EXTRACT}
+# The exact nested tool name, independent of protojson field order; anything
+# unparsable or ambiguous leaves name empty and falls through to deny.
+name=$(printf '%s' "$payload" | json_key 'toolCall' 'name')
+case "$name" in
+  read_file|view_file|code_search|list_dir|list_directory|find_file|find_by_name|grep_search|search_directory|finish|wait|wait_5_seconds|update_steps)
+    exit 0 ;;
+  *)
+    printf '%s\n' '{"decision":"deny","reason":"Review Loop reviewer is read-only"}' ;;
+esac
+`
+
+// The hook command quotes its script path for sh; a quote in the path would break the gate
+// open, so refuse it instead of discovering a malformed command after the reviewer started.
+function hookCommand(script: string): string {
+  if (script.includes(`'`)) throw new Error(`reviewer hook path ${script} must not contain a single quote`)
+  return `/bin/sh '${script}'`
+}
+
+function agyReviewerHooks(shadow: string): string {
+  return JSON.stringify({
+    reviewloop: {
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [{ type: 'command', command: hookCommand(join(shadow, '.agents', 'reviewloop-hook.sh')), timeout: 5 }]
+        }
+      ]
+    }
+  })
+}
+
 async function askAgy(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
+  posixHookRequired('agy')
   return temporary({}, async (dir) => {
     const shadow = mirror ?? (await shadowWorkspace(cwd, dir))
+    // The mirror excludes the repository's own .agents; ours is written fresh so only
+    // the read-only gate below is discovered. Parallel review parts share the mirror,
+    // so each file is renamed into place atomically.
+    await mkdir(join(shadow, '.agents'), { recursive: true })
+    await writeAtomic(join(shadow, '.agents', 'hooks.json'), agyReviewerHooks(shadow))
+    await writeAtomic(join(shadow, '.agents', 'reviewloop-hook.sh'), AGY_REVIEWER_HOOK)
     const r = await exec.run(
       'agy',
       [
@@ -424,16 +623,41 @@ async function askAgy(cwd: string, prompt: string, model: string, mirror?: strin
 // Devin's read permission is a blocklist over a real home directory (see UNCONFINED_REVIEWERS in protocol.ts).
 const DEVIN_HOME_DENIES = [
   '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.azure', '.terraform.d', '.pi', '.claude', '.local/share/opencode',
+  '.local/share/devin',
   '.config/op', '.config/gh', '.config/glab', '.config/gcloud', '.config/opencode',
   'Library/Keychains', 'AppData/Roaming', 'AppData/Local/Google'
 ]
+
+// disabled_tools only covers part of the surface: the MCP meta-tools, skill and
+// read_page_content ignore it, so a PreToolUse hook default-denies every tool that is
+// not explicitly read-only. Silent exit keeps the normal permission rules as a second
+// layer for the allowed names.
+export const DEVIN_REVIEWER_HOOK = String.raw`#!/bin/sh
+payload=$(cat)
+${HOOK_JSON_KEY_EXTRACT}
+# The exact top-level tool name, independent of field order and adjacency; anything
+# unparsable or ambiguous leaves name empty and falls through to block.
+name=$(printf '%s' "$payload" | json_key '' 'tool_name')
+case "$name" in
+  read|grep|glob|find_file_by_name|list|ls|notebook_read|todo_write)
+    exit 0 ;;
+  *)
+    printf '%s\n' '{"decision":"block","reason":"Review Loop reviewer is read-only"}' ;;
+esac
+`
 
 const DEVIN_REVIEWER_CONFIG = {
   permission_mode: 'normal',
   subagents_enabled: false,
   // Tool removal is stronger than a permission decision: even a read-only approval path cannot
-  // revive mutation, shell execution, or network egress tools in current Devin versions.
-  disabled_tools: ['exec', 'edit', 'write', 'apply_patch', 'notebook_edit', 'webfetch', 'web_search'],
+  // revive mutation, shell execution, or network egress tools in current Devin versions. Names the
+  // current version does not know are ignored silently; the hook below covers those.
+  disabled_tools: [
+    'exec', 'edit', 'write', 'apply_patch', 'notebook_edit', 'webfetch', 'web_search',
+    'read_page_content', 'browser_preview', 'close_browser_preview', 'ask_user_question',
+    'request_scope', 'add_workspace_directory', 'get_output', 'write_to_process', 'kill_shell',
+    'skill', 'mcp_call_tool', 'mcp_list_servers', 'mcp_list_tools', 'mcp_read_resource'
+  ],
   read_config_from: {
     agents_standard: false,
     cursor: false,
@@ -443,7 +667,9 @@ const DEVIN_REVIEWER_CONFIG = {
     codex: false,
     kiro: false,
     opencode: false,
-    zed: false
+    zed: false,
+    // Devin Cloud MCP servers and personal plugins stay out of reviewer sessions.
+    cloud: false
   },
   permissions: {
     deny: [
@@ -484,38 +710,55 @@ const DEVIN_REVIEWER_CONFIG = {
   }
 }
 
-async function askDevin(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
-  return temporary(
-    { 'prompt.txt': prompt, 'config.json': JSON.stringify(DEVIN_REVIEWER_CONFIG) },
-    async (dir) => {
-      const r = await exec.run(
-        'devin',
-        [
-          '--print',
-          '--prompt-file',
-          join(dir, 'prompt.txt'),
-          '--config',
-          join(dir, 'config.json'),
-          '--permission-mode',
-          'normal',
-          '--respect-workspace-trust',
-          'false',
-          ...(model ? ['--model', model] : [])
-        ],
-        { cwd: mirror ?? (await shadowWorkspace(cwd, dir)), timeoutMs: 20 * 60_000 }
-      )
-      return textReply('devin', r)
+function devinReviewerConfig(hook: string) {
+  return {
+    ...DEVIN_REVIEWER_CONFIG,
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: '',
+          hooks: [{ type: 'command', command: hookCommand(hook), timeout: 5 }]
+        }
+      ]
     }
-  )
+  }
+}
+
+async function askDevin(cwd: string, prompt: string, model: string, mirror?: string): Promise<string> {
+  posixHookRequired('devin')
+  return temporary({ 'prompt.txt': prompt }, async (dir) => {
+    const hook = join(dir, 'reviewloop-hook.sh')
+    await writeFile(hook, DEVIN_REVIEWER_HOOK, 'utf8')
+    const config = join(dir, 'config.json')
+    await writeFile(config, JSON.stringify(devinReviewerConfig(hook)), 'utf8')
+    const r = await exec.run(
+      'devin',
+      [
+        '--print',
+        '--prompt-file',
+        join(dir, 'prompt.txt'),
+        '--config',
+        config,
+        '--permission-mode',
+        'normal',
+        '--respect-workspace-trust',
+        'false',
+        ...(model ? ['--model', model] : [])
+      ],
+      { cwd: mirror ?? (await shadowWorkspace(cwd, dir)), timeoutMs: 20 * 60_000 }
+    )
+    return textReply('devin', r)
+  })
 }
 
 /**
- * Builds the filtered mirror once for a multi-call review (agy and devin only; others get undefined)
- * and removes it after. Pass it to askReviewer so each call reuses it instead of copying the workspace.
+ * Builds the filtered mirror once for a multi-call review (agy, devin and opencode only;
+ * others get undefined) and removes it after. Pass it to askReviewer so each call reuses
+ * it instead of copying the workspace.
  */
 export async function withReviewerMirror<T>(cwd: string, agent: string, run: (mirror?: string) => Promise<T>): Promise<T> {
   const kind = reviewerAgent(agent)
-  if (kind !== 'agy' && kind !== 'devin') return run()
+  if (kind !== 'agy' && kind !== 'devin' && kind !== 'opencode') return run()
   return temporary({}, async (dir) => run(await shadowWorkspace(cwd, dir)))
 }
 
@@ -527,7 +770,7 @@ export async function askReviewer(cwd: string, prompt: string, model: string, ag
     case 'pi':
       return askPi(cwd, prompt, model)
     case 'opencode':
-      return askOpencode(cwd, prompt, model)
+      return askOpencode(cwd, prompt, model, mirror)
     case 'agy':
       return askAgy(cwd, prompt, model, mirror)
     case 'devin':

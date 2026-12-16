@@ -84,24 +84,38 @@ Then run **Review Loop: Review this workspace's changes** from the command palet
    branch unless you set one) and adds untracked files. Lockfiles, binary files, credential-shaped
    files and files with more than 1,500 changed lines are listed but not shown. Credential-shaped
    contents are excluded before the diff is assembled and become explicit coverage gaps; filenames
-   alone are still shown so the reviewer knows that input was withheld.
+   alone are still shown so the reviewer knows that input was withheld. Git attributes that
+   suppress a diff (`-diff` or the `binary` macro, in any `.gitattributes`, even one committed
+   before the change) cannot hide text: suppressed files are detected with `git check-attr` and
+   their real text is recovered into the review. Only true binary content (NUL bytes) stays
+   excluded, and external diff drivers and textconv commands are never executed.
 2. It asks the reviewer backend you chose in Settings. The direct backends (`claude`, `pi`,
    `opencode`, `agy`/`antigravity`, `devin`) run headless with backend-specific output decoding
    and restrictions on mutation. Claude Code runs in its restricted mode and is limited to `Read`
-   and `Glob` with no shell, MCP servers, hooks, project settings or saved session. Pi is limited
-   to `read`, `grep`, `find` and `ls` with MCP, other extensions, skills, prompt templates, context
+   and `Glob` with no shell, MCP servers, hooks, project settings or saved session; the adapter
+   probes for `--restricted` support once and refuses to run without it rather than silently
+   weakening confinement. Pi is limited
+   to `read`, `find` and `ls` with MCP, other extensions, skills, prompt templates, context
    files and session persistence disabled; a plugin-owned extension checks each read/search path
-   against the workspace and credential-shaped files, and blocks credential material in search
-   output. OpenCode runs standalone with project configuration disabled and a plugin-owned inline
-   reviewer agent that denies every action except local read, glob and list
-   (grep is denied because OpenCode cannot confine its search path) plus explicit denies for
-   credential-shaped files and outside directories. Antigravity and Devin run in a temporary
+   against the workspace and credential-shaped files, and blocks credential material in read
+   output. OpenCode, Antigravity and Devin all run in a temporary
    filtered view of the workspace outside the repository, without root agent configuration, so
-   project hooks and MCP servers are not discovered and credential files and symlinks are absent;
-   instructions inside files remain untrusted data. Antigravity uses stream-json input with
-   session-scoped permissions that deny writes, commands, network access, MCP and unsandboxed
-   execution. Devin uses a plugin-owned permission file that denies execution, edits, writes,
-   fetches, web search, MCP tools and subagents.
+   project hooks and MCP servers are not discovered and credential files and symlinks are absent —
+   a symlink in the repository cannot become a read path outside the workspace for any of them.
+   OpenCode additionally runs standalone with project configuration disabled and a plugin-owned
+   inline reviewer agent that denies every action except local read, glob and list
+   (grep is denied because OpenCode cannot confine its search path) plus explicit denies for
+   credential-shaped files and outside directories, as a second layer inside the mirror.
+   Antigravity uses stream-json input with session-scoped permissions that deny writes, commands,
+   URL execution/reads/downloads, MCP and unsandboxed execution; because Antigravity's permission
+   engine has no action for its network, browser, workflow, image or subagent tools at all, a
+   plugin-owned workspace hook gates every tool call against a read-only allowlist and denies the
+   rest. Devin uses a plugin-owned permission file that denies execution, edits, writes,
+   fetches, web search, MCP tools and subagents, disables cloud configuration import and
+   nonessential tools, and applies the same read-only-allowlist hook, because several of Devin's
+   meta tools (`skill`, the MCP meta-tools) ignore its `disabled_tools` list. The hook gates need
+   a POSIX shell, so the Antigravity and Devin reviewers refuse to run on Windows; use Pi,
+   OpenCode or Claude there.
 
    `terminal:<agent>` supports any agent Orca launches. The worker writes the full review prompt
    to `.orca/review-loop/reviewer-prompt.md`, starts that agent through Orca with a short
@@ -161,14 +175,24 @@ model or the workspace trustworthy. The important boundaries are these:
 - **Reviewer backends are vendor permission systems, not a plugin sandbox.** The Claude, Pi,
   OpenCode and Antigravity adapters are intended both to prevent mutation and to confine reads to
   the review input, with credential-shaped files excluded from the diff, absent from mirrors, or
-  denied. Claude confinement uses `--restricted` plus `blockReadsOutsideWorkingDirectories`; use
-  Claude Code v2.1.257 or later. Fake-secret probes of the Pi, OpenCode and Antigravity adapters
+  denied. Claude confinement uses `--restricted` plus `blockReadsOutsideWorkingDirectories`, and
+  the reviewer refuses to run on a Claude Code without `--restricted` (introduced in v2.1.248);
+  prefer a current version, because upstream boundary fixes for restricted mode continued after
+  that release. Fake-secret probes of the Pi, OpenCode and Antigravity adapters
   have shown credential files blocked or absent and an arbitrary file outside the workspace denied,
   but those guarantees ultimately depend on the installed CLI and version.
+- **The Antigravity and Devin read-only gates are shell hooks, and hooks fail open if they cannot
+  run.** Their allowlist hook is a small POSIX shell script both CLIs execute before each tool
+  call; if the shell or script cannot execute, both CLIs carry on as if it had allowed the call.
+  That is why these two reviewers refuse Windows rather than degrading silently. On POSIX, keep
+  them as defense in depth, not as proof: the permission rules beneath them still apply.
 - **Devin CLI is the exception for read confinement.** Its adapter denies execution, writes,
-  fetches, web search, MCP and subagents, runs in the filtered mirror and denies common credential
-  paths. Current Devin CLI versions still auto-approve read-only tools outside the workspace and
-  do not offer a workspace-only read boundary that the plugin can enforce. A prompt-injected
+  fetches, web search, MCP and subagents, runs in the filtered mirror, blocks its skill and MCP
+  meta-tools with the hook, disables Devin Cloud configuration import and denies common credential
+  paths (including Devin's own `~/.local/share/devin`). Local Devin plugins' rules and hooks can
+  still load in the session — there is no switch that isolates them — and current Devin CLI
+  versions still auto-approve read-only tools outside the workspace with no workspace-only read
+  boundary the plugin can enforce. A prompt-injected
   Devin reviewer can therefore read arbitrary non-credential files outside the workspace. Choose
   another reviewer backend when reviewing code you do not trust with those files.
 - **`terminal:<agent>` is not enforced read-only.** It is a compatibility backend: the agent runs
@@ -214,20 +238,24 @@ but model and effort stay in the text settings because those hosts cannot carry 
 
 | Reviewer setting | Runs | Read-only enforced | Reads outside workspace |
 | --- | --- | --- | --- |
-| `claude`, `pi`, `opencode`, `agy` / `antigravity` | headless CLI adapter | yes | blocked |
-| `devin` | headless CLI adapter | yes (no writes or execution) | **allowed**, see below |
+| `claude`, `pi`, `opencode` | headless CLI adapter | yes | blocked |
+| `agy` / `antigravity` | headless CLI adapter, POSIX only | yes | blocked |
+| `devin` | headless CLI adapter, POSIX only | yes (no writes or execution) | **allowed**, see below |
 | `terminal:<agent>` | any agent in Orca's launch catalog, in a normal terminal | no, prompt only | not restricted |
 
 `terminal:<agent>` ids are matched case-insensitively against Orca's agent catalog, so ids with `-`
 or `.` work. Older Orcas without the catalog launch the id as typed; they apply the agent's default
 model and effort. The settings accept ids up to 80 characters. The plugin uses only Node APIs with
-fallbacks (for example `O_NOFOLLOW` is skipped on Windows), so it runs on macOS, Linux and Windows.
+fallbacks (for example `O_NOFOLLOW` is skipped on Windows), so it runs on macOS, Linux and Windows;
+the Antigravity and Devin reviewers are the exception above because their read-only gate is a
+POSIX shell hook.
 
 **Devin residual risk.** The Devin adapter cannot confine reads to the workspace, so a prompt-injected
 review can read non-credential files elsewhere on the computer. The Review panel warns when Devin
 (directly or as `terminal:devin`) is the reviewer. Credential-shaped files (keys, `.env`, cloud and
-token files) are excluded from the diff and absent from the mirrors Devin reads, but that does not
-cover files outside the workspace.
+token files, `credentials.toml`, `auth.json`) are excluded from the diff, absent from the mirrors
+Devin reads and denied outside them where the adapter can name the path, but that does not
+cover arbitrary files outside the workspace.
 
 **Capability note.** `terminal:send` stays in the manifest: Orca's `terminal.close`, which Cancel fix
 and closing a finished or timed-out terminal reviewer use, needs it.
@@ -338,3 +366,9 @@ orca plugin dev watch .
 
 `orca plugin test .` runs the whole loop against a real git repository in a temp folder, with only
 the reviewer agent faked.
+
+Note: with `node_modules` installed, `orca plugin inspect .` refuses the folder because
+`node_modules/.bin` contains symlinks and inspect hashes the working tree the way install does.
+The release path is unaffected — `orca plugin release-entry .` reads the committed HEAD, which
+never contains `node_modules` — and `dev load`/`dev watch`/`validate`/`check`/`test` all work in
+the dirty checkout. Run `inspect` in a clean clone if you need it.

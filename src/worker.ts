@@ -10,7 +10,7 @@ import { canonicalJson, integrityStorageKey, isObj, plural } from './integrity'
 import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from './git'
 import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
 import { askReviewer, withReviewerMirror } from './reviewer'
-import { askOrcaTerminalReviewer, terminalReviewerAgent } from './terminal-reviewer'
+import { askOrcaTerminalReviewer, closeInFlightTerminalReviewers, closeRecordedTerminalReviewers, terminalReviewerAgent } from './terminal-reviewer'
 import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewParts, reviewPrompt, type DismissedPattern } from './guide'
 import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
 import { rejectWorkspaceLinks } from './workspace-paths'
@@ -77,6 +77,10 @@ const rememberAgentReport = (key: string, state: 'working' | 'blocked' | 'waitin
 }
 /** One pull/merge-request submission at a time in a workspace: posting is slow and not atomic. */
 const submitting = new Set<string>()
+/** The orca this worker was activated with: deactivate has no argument of its own. */
+let workerApi: OrcaWorkerApi | undefined
+/** Set by deactivate: an agent report landing during shutdown must not schedule a re-check. */
+let stopping = false
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 
@@ -425,16 +429,49 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
   const parsed = parseDiff(diff.patch)
   const files = [...parsed.files, ...diff.excluded]
   const hunks = parsed.hunks
-  if (files.length === 0) throw new Error(`No changes against ${diff.base}`)
   await hideReviewDir(ws.path).catch((e: unknown) => orca.log(`git exclude: ${message(e)}`))
   // The diff reads can be slow. Load and replace the prior review only inside the workspace's
   // mutation chain, so a refresh or comment saved meanwhile cannot overwrite this new review or be lost by it.
-  const { started, carried } = await serialized(ws, async () => {
+  const { started, carried, converged } = await serialized(ws, async () => {
     const previous = await (fixRound === 0 ? loadOrDiscard(orca, ws) : load(orca, ws))
     // Findings carry over on the same branch, so the reviewer says which ones the code now fixes.
     const carried = previous?.branch === diff.branch ? previous : null
     const round = (carried?.round ?? 0) + 1
     const coverage = coverageOf({ files, hunks }, fixRound > 0 && carried?.state === 'ready' ? carried.hunks : undefined, calls)
+    // A reverted or reset branch leaves an empty diff: with a review already saved, converge it
+    // to clean so its findings can settle; with none, there is simply nothing to review.
+    if (files.length === 0) {
+      if (!previous) throw new Error(`No changes against ${diff.base}`)
+      const now = Date.now()
+      const cleared: Review = {
+        schema: SCHEMA,
+        workspaceId: ws.id,
+        branch: diff.branch,
+        base: diff.base,
+        baseSha: diff.baseSha,
+        headSha: diff.headSha,
+        dirty: diff.dirty,
+        headNow: diff.headSha,
+        // A failed read (offline, signed out) keeps the pull request already known.
+        ...(found ? { pr: found.pr } : carried?.pr ? { pr: carried.pr } : {}),
+        state: 'ready',
+        startedAt: now,
+        finishedAt: now,
+        round,
+        summary: `The diff is now empty: nothing differs from ${diff.base}, so the earlier findings no longer apply.`,
+        files: [],
+        hunks: [],
+        groups: [],
+        findings: [],
+        coverage,
+        ...(verify ? { verification: { round, command: verifyCommand, status: 'running' as const, startedAt: now } } : {}),
+        nextFinding: carried?.nextFinding ?? 1
+      }
+      // Only threads that were read: a failed read must not pass for "all resolved".
+      const started = found?.threads ? mergeThreads(cleared, found.threads) : cleared
+      await save(orca, ws, started)
+      return { started, carried, converged: true }
+    }
     const fresh: Review = {
       schema: SCHEMA,
       workspaceId: ws.id,
@@ -461,7 +498,7 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     // Only threads that were read: a failed read must not pass for "all resolved".
     const started = found?.threads ? mergeThreads(fresh, found.threads) : fresh
     await save(orca, ws, started)
-    return { started, carried }
+    return { started, carried, converged: false }
   })
   if (started.verification) {
     const verification = runVerification(orca, ws, started.verification).catch((e: unknown) =>
@@ -472,6 +509,8 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
       if (verifying.get(ws.id) === verification) verifying.delete(ws.id)
     })
   }
+  // Nothing left to ask a reviewer about: the clean review saved above is the whole result.
+  if (converged) return
   // Repository instructions are read from the base branch: the change under review cannot rewrite its own review rules.
   const [memory, repoInstructions] = await Promise.all([
     loadMemory(orca, ws),
@@ -722,6 +761,7 @@ async function launchFix(
 }
 
 function settle(orca: OrcaWorkerApi, ws: Workspace, terminalId: string): void {
+  if (stopping) return
   clearTimeout(settling.get(ws.id))
   const timer = setTimeout(() => {
     if (settling.get(ws.id) === timer) settling.delete(ws.id)
@@ -797,6 +837,8 @@ async function reviewOf(orca: OrcaWorkerApi, workspaceId: string): Promise<{ ws:
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  workerApi = orca
+  stopping = false
   const { handle } = orca.panels
 
   const open = async (workspaceId?: string): Promise<Workspace> => {
@@ -1046,6 +1088,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else if (review.fix.working) settle(orca, ws, e.terminalId)
   })
 
+  // A reviewer terminal outlives its worker on a restart: close any a dead run left behind.
+  void closeRecordedTerminalReviewers(orca).catch((e: unknown) => orca.log(`startup reviewer terminals: ${message(e)}`))
+
   // No review survives a worker restart: say so in files a dead run left "reviewing".
   void orca.host
     .call('workspace.list')
@@ -1081,4 +1126,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     })
     .catch((e: unknown) => orca.log(`startup: ${message(e)}`))
+}
+
+/** Orca awaits this before the worker stops: nothing it launched may keep running unsupervised. */
+export async function deactivate(): Promise<void> {
+  stopping = true
+  for (const timer of settling.values()) clearTimeout(timer)
+  settling.clear()
+  await closeInFlightTerminalReviewers(workerApi)
 }

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,7 +6,18 @@ import { pathToFileURL } from 'node:url'
 import { assert, test } from 'orca/testing'
 import * as ts from 'typescript'
 import { exec, type RunOptions, type RunResult } from './git'
-import { askReviewer, claudeSupportsRestricted, resetClaudeProbe, reviewerAgent, shadowLimits, shadowWorkspace, staleMs, withReviewerMirror } from './reviewer'
+import {
+  AGY_REVIEWER_HOOK,
+  DEVIN_REVIEWER_HOOK,
+  askReviewer,
+  claudeSupportsRestricted,
+  resetClaudeProbe,
+  reviewerAgent,
+  shadowLimits,
+  shadowWorkspace,
+  staleMs,
+  withReviewerMirror
+} from './reviewer'
 import { UNCONFINED_REVIEWERS } from './protocol'
 
 
@@ -127,14 +139,21 @@ test('pi reads the prompt on stdin, disables project resources, and loads only t
 })
 
 test('opencode uses a plugin-owned read-only reviewer config and joins text events', async () => {
+  const dir = workspace()
   let config = ''
   let input = ''
   let argsSeen: string[] = []
+  let shadow = ''
+  let shadowHasA = false
+  let shadowHasAgents = true
   await fake(
     (cmd, args, options) => {
       assert.equal(cmd, 'opencode')
       argsSeen = args
       input = options?.input ?? ''
+      shadow = options?.cwd ?? ''
+      shadowHasA = existsSync(join(shadow, 'a.ts'))
+      shadowHasAgents = existsSync(join(shadow, 'AGENTS.md'))
       assert.equal(options?.env?.OPENCODE_DISABLE_PROJECT_CONFIG, '1')
       config = options?.env?.OPENCODE_CONFIG_CONTENT ?? ''
       return {
@@ -144,9 +163,14 @@ test('opencode uses a plugin-owned read-only reviewer config and joins text even
       }
     },
     async () => {
-      assert.equal(await askReviewer('/repo', 'review from opencode', 'anthropic/claude-sonnet-5-5', 'opencode'), '{"summary":"open"}')
+      assert.equal(await askReviewer(dir, 'review from opencode', 'anthropic/claude-sonnet-5-5', 'opencode'), '{"summary":"open"}')
     }
   )
+  rmSync(dir, { recursive: true, force: true })
+  // The reviewer runs in the filtered mirror, not the repository itself.
+  assert.notEqual(shadow, dir)
+  assert.equal(shadowHasA, true)
+  assert.equal(shadowHasAgents, false)
   assert.equal(input, 'review from opencode')
   assert.deepEqual(argsSeen.slice(0, 7), ['run', '--standalone', '--format', 'json', '--archived', '--agent', 'reviewloop'])
   const parsed = JSON.parse(config)
@@ -174,6 +198,7 @@ test('opencode uses a plugin-owned read-only reviewer config and joins text even
 })
 
 test('opencode text events are deduplicated by part id', async () => {
+  const dir = workspace()
   await fake(
     (cmd) => {
       assert.equal(cmd, 'opencode')
@@ -181,9 +206,10 @@ test('opencode text events are deduplicated by part id', async () => {
       return { code: 0, stdout: `${JSON.stringify({ type: 'text', part })}\n${JSON.stringify({ type: 'text', part })}\n`, stderr: '' }
     },
     async () => {
-      assert.equal(await askReviewer('/repo', 'review', '', 'opencode'), '{"summary":"open"}')
+      assert.equal(await askReviewer(dir, 'review', '', 'opencode'), '{"summary":"open"}')
     }
   )
+  rmSync(dir, { recursive: true, force: true })
 })
 
 test('agy reads the prompt on stdin in a customization-free shadow workspace', async () => {
@@ -195,6 +221,8 @@ test('agy reads the prompt on stdin in a customization-free shadow workspace', a
   let input = ''
   let settings = ''
   let shadow = ''
+  let hookConfig = ''
+  let hookScript = ''
   let shadowHasA = false
   let shadowHasAgents = true
   let shadowHasEnv = true
@@ -216,6 +244,8 @@ test('agy reads the prompt on stdin in a customization-free shadow workspace', a
       writeFileSync(join(shadow, 'a.ts'), 'shadow-only edit\n')
       shadowSourceUnchanged = readFileSync(join(dir, 'a.ts'), 'utf8') === 'export const a = 1\n'
       settings = args[args.indexOf('--settings') + 1] ?? ''
+      hookConfig = readFileSync(join(shadow, '.agents', 'hooks.json'), 'utf8')
+      hookScript = readFileSync(join(shadow, '.agents', 'reviewloop-hook.sh'), 'utf8')
       return {
         code: 0,
         stdout: `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"summary":"agy"}' } })}\n`,
@@ -242,9 +272,18 @@ test('agy reads the prompt on stdin in a customization-free shadow workspace', a
   rmSync(dir, { recursive: true, force: true })
   assert.ok(parsed.permissions.deny.includes('command(*)'))
   assert.ok(parsed.permissions.deny.includes('write_file(*)'))
+  assert.ok(parsed.permissions.deny.includes('download_url(*)'))
   assert.equal(parsed.permissions.allow.includes('read_file(*)'), false)
   assert.ok(parsed.permissions.allow.includes(`read_file(${shadow})`))
   assert.equal(parsed.allowNonWorkspaceAccess, false)
+  // agy's permission actions cannot cover web search, workflows, subagents or MCP
+  // resources, so a workspace hook default-denies every tool outside the read-only set.
+  const hooks = JSON.parse(hookConfig) as { reviewloop?: { PreToolUse?: { matcher?: string; hooks?: { command?: string }[] }[] } }
+  const command = hooks.reviewloop?.PreToolUse?.[0]?.hooks?.[0]?.command ?? ''
+  assert.equal(hooks.reviewloop?.PreToolUse?.[0]?.matcher, '*')
+  assert.ok(command.includes(join(shadow, '.agents', 'reviewloop-hook.sh')))
+  assert.match(hookScript, /read_file\|view_file/)
+  assert.match(hookScript, /decision":"deny/)
 })
 
 test('devin uses prompt and permission files instead of argv or project instructions', async () => {
@@ -263,6 +302,9 @@ test('devin uses prompt and permission files instead of argv or project instruct
         prompt: readFileSync(args[args.indexOf('--prompt-file') + 1] ?? '', 'utf8'),
         config: readFileSync(args[args.indexOf('--config') + 1] ?? '', 'utf8')
       }
+      // The hook script sits next to the config in the same temp dir; read it before cleanup.
+      const hookPath = (JSON.parse(files.config).hooks?.PreToolUse?.[0]?.hooks?.[0]?.command as string | undefined)?.replace(/^\/bin\/sh '/, '').replace(/'$/, '') ?? ''
+      files.hook = hookPath ? readFileSync(hookPath, 'utf8') : ''
       return { code: 0, stdout: '{"summary":"devin"}\n', stderr: '' }
     },
     async () => {
@@ -286,8 +328,19 @@ test('devin uses prompt and permission files instead of argv or project instruct
   assert.ok(parsed.permissions.deny.includes('Read(**/.env.*)'))
   assert.ok(parsed.permissions.deny.includes('Read(**/.git/**)'))
   assert.ok(parsed.permissions.deny.includes('Read(~/.ssh/**)'))
+  assert.ok(parsed.permissions.deny.includes('Read(~/.local/share/devin/**)'))
   for (const rule of ['Read(~/.claude/**)', 'Read(~/.config/opencode/**)', 'Read(~/.config/gcloud/**)', 'Read(~/.codex/**)', 'Read(~/.gemini/**)', 'Read(~/.zsh_history)', 'Read(~/.npmrc)', 'Read(/proc/**)', 'Read(~/.local/share/opencode/**)', 'Read(~/.terraform.d/**)', 'Read(~/.azure/**)', 'Read(~/Library/Keychains/**)', 'Read(~/.pi/**)'])
     assert.ok(parsed.permissions.deny.includes(rule), rule)
+  // Devin Cloud MCP servers and personal plugins stay out of reviewer sessions.
+  assert.equal(parsed.read_config_from.cloud, false)
+  for (const tool of ['browser_preview', 'request_scope', 'add_workspace_directory', 'skill', 'mcp_call_tool'])
+    assert.ok((parsed.disabled_tools as string[]).includes(tool), tool)
+  // disabled_tools cannot reach the MCP meta-tools, skill or read_page_content, so a
+  // PreToolUse hook default-denies every tool outside the read-only set.
+  const hookEntry = (parsed.hooks?.PreToolUse as { matcher?: string; hooks?: { command?: string }[] }[] | undefined)?.[0]
+  assert.equal(hookEntry?.matcher, '')
+  assert.match(files.hook ?? '', /read\|grep\|glob/)
+  assert.match(files.hook ?? '', /decision":"block/)
   assert.notEqual(shadow, dir)
   assert.equal(shadowHasDevin, false)
   rmSync(dir, { recursive: true, force: true })
@@ -351,23 +404,27 @@ test('shadow workspace skips generated dirs, nested customizations stay, links a
   assert.deepEqual(UNCONFINED_REVIEWERS, ['devin'])
 })
 
-test('claude falls back to allowedTools and user settings when --restricted is unsupported', async () => {
-  let seen: string[] = []
+test('claude refuses to run when --restricted is unsupported', async () => {
+  let ran = false
   resetClaudeProbe()
-  await fake(
-    (_cmd, args) => {
-      if (args[0] === '--help') return { code: 0, stdout: '  --tools <tools...>', stderr: '' }
-      seen = args
-      return { code: 0, stdout: JSON.stringify({ type: 'result', result: 'ok' }), stderr: '' }
-    },
-    async () => {
-      assert.equal(await askReviewer('/repo', 'p', '', 'claude'), 'ok')
-      assert.equal(await claudeSupportsRestricted(), false)
-    }
+  await assert.rejects(
+    fake(
+      (_cmd, args) => {
+        if (args[0] === '--help') return { code: 0, stdout: '  --tools <tools...>', stderr: '' }
+        ran = true
+        return { code: 0, stdout: JSON.stringify({ type: 'result', result: 'ok' }), stderr: '' }
+      },
+      async () => {
+        await askReviewer('/repo', 'p', '', 'claude')
+        assert.equal(await claudeSupportsRestricted(), false)
+      }
+    ),
+    /--restricted/
   )
   resetClaudeProbe()
-  assert.equal(seen.includes('--restricted'), false)
-  assert.deepEqual(seen.slice(seen.indexOf('--allowedTools'), seen.indexOf('--allowedTools') + 4), ['--allowedTools', 'Read,Glob', '--setting-sources', 'user'])
+  // The weaker allowedTools/settings-sources fallback must never launch: it cannot
+  // keep user and project customization out of the review.
+  assert.equal(ran, false)
 })
 
 test('mirror keeps nested build/vendor dirs, skips root-level generated trees, and enforces caps', async () => {
@@ -411,18 +468,20 @@ test('stale temp directories are swept on the next review', async () => {
   assert.equal(existsSync(old), false)
 })
 
-test('a multi-call agy or devin review mirrors the workspace once and cleans it up', async () => {
-  for (const agent of ['agy', 'devin']) {
+test('a multi-call agy, devin or opencode review mirrors the workspace once and cleans it up', async () => {
+  for (const agent of ['agy', 'devin', 'opencode']) {
     const dir = workspace()
     const cwds: string[] = []
+    const reply =
+      agent === 'agy'
+        ? `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } })}\n`
+        : agent === 'opencode'
+          ? `${JSON.stringify({ type: 'text', part: { text: 'ok' } })}\n`
+          : 'ok\n'
     await fake(
       (_cmd, _args, options) => {
         cwds.push(options?.cwd ?? '')
-        return {
-          code: 0,
-          stdout: agent === 'agy' ? `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } })}\n` : 'ok\n',
-          stderr: ''
-        }
+        return { code: 0, stdout: reply, stderr: '' }
       },
       () =>
         withReviewerMirror(dir, agent, async (mirror) => {
@@ -438,4 +497,89 @@ test('a multi-call agy or devin review mirrors the workspace once and cleans it 
     rmSync(dir, { recursive: true, force: true })
   }
   await withReviewerMirror('/repo', 'claude', async (mirror) => assert.equal(mirror, undefined))
+})
+
+test('agy and devin refuse to launch on Windows, where their confinement hooks fail open', async () => {
+  if (process.platform === 'win32') return
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  try {
+    for (const agent of ['agy', 'devin'])
+      await assert.rejects(askReviewer('/repo', 'p', '', agent), /POSIX shell hook for read-only and network confinement/)
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
+
+test('reviewer confinement hooks allow reads and deny everything else under real sh', () => {
+  if (process.platform === 'win32') return
+  const run = (script: string, payload: string) => spawnSync('/bin/sh', ['-c', script], { input: payload, encoding: 'utf8' })
+  // Real hook payload shapes: agy uses camelCase protojson, devin snake_case fields.
+  const agyPayload = (name: string, args: unknown = {}) =>
+    JSON.stringify({
+      artifactDirectoryPath: '/x/brain/conv',
+      conversationId: 'conv',
+      cwd: '/x/ws',
+      hookEventName: 'PreToolUse',
+      lastUserInput: 'review this diff',
+      modelName: 'gemini',
+      rootConversationId: 'conv',
+      stepIdx: 2,
+      toolCall: { args, id: 'call_16490814292865335066', name },
+      transcriptPath: '/x/brain/conv/.system_generated/logs/transcript_full.jsonl',
+      workspacePaths: ['/x/ws']
+    })
+  const devinPayload = (name: string, input: unknown = {}) =>
+    JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: 's', prompt_id: 'p' })
+
+  const agyRead = run(AGY_REVIEWER_HOOK, agyPayload('read_file', { Path: '/x/ws/a.txt' }))
+  assert.equal(agyRead.status, 0)
+  assert.equal(agyRead.stdout, '')
+  const agyReorderedRead = run(
+    AGY_REVIEWER_HOOK,
+    '{"toolCall":{"name":"read_file","args":{"Path":"/x/ws/a.txt"},"id":"call_1"},"transcriptPath":"x"}'
+  )
+  assert.equal(agyReorderedRead.status, 0)
+  assert.equal(agyReorderedRead.stdout, '')
+  for (const payload of [
+    agyPayload('search_web', { query: 'cats' }),
+    // A crafted args object repeating an allowed id/name pair must not impersonate read_file,
+    // even when object serialization puts it after the real name.
+    agyPayload('search_web', { query: 'x', nested: { id: 'call_9', name: 'read_file' } }),
+    '{"toolCall":{"name":"search_web","args":{"nested":{"id":"call_9","name":"read_file"}},"id":"call_1"},"transcriptPath":"x"}',
+    'not json',
+    ''
+  ]) {
+    const r = run(AGY_REVIEWER_HOOK, payload)
+    assert.equal(r.status, 0)
+    assert.match(r.stdout, /"decision":"deny"/)
+  }
+
+  const devinRead = run(DEVIN_REVIEWER_HOOK, devinPayload('read', { file_path: '/x/ws/a.txt' }))
+  assert.equal(devinRead.status, 0)
+  assert.equal(devinRead.stdout, '')
+  const devinReorderedRead = run(
+    DEVIN_REVIEWER_HOOK,
+    '{"tool_input":{"file_path":"/x/ws/a.txt"},"session_id":"s","tool_name":"read","hook_event_name":"PreToolUse"}'
+  )
+  assert.equal(devinReorderedRead.status, 0)
+  assert.equal(devinReorderedRead.stdout, '')
+  const devinPrettyRead = run(DEVIN_REVIEWER_HOOK, '{\n  "tool_input": {"file_path": "/x/ws/a.txt"},\n  "tool_name": "read"\n}\n')
+  assert.equal(devinPrettyRead.status, 0)
+  assert.equal(devinPrettyRead.stdout, '')
+  for (const payload of [
+    devinPayload('skill', { command: 'list' }),
+    devinPayload('mcp_call_tool', { server_name: 'browse' }),
+    // Spoof attempts inside tool_input lose even when serializer order or adjacency changes.
+    devinPayload('skill', { nested: { tool_name: 'read', tool_input: {} } }),
+    '{"tool_input":{"nested":{"tool_name":"read","tool_input":{}}},"session_id":"s","tool_name":"skill"}',
+    '{"tool_name":"skill","session_id":"s","tool_input":{"nested":{"tool_name":"read","tool_input":{}}}}',
+    '{"tool_name":"skill","tool_name":"read","tool_input":{}}',
+    '{"tool_name":"read","tool_input":{"x":"\\x"}}',
+    'not json'
+  ]) {
+    const r = run(DEVIN_REVIEWER_HOOK, payload)
+    assert.equal(r.status, 0)
+    assert.match(r.stdout, /"decision":"block"/)
+  }
 })
