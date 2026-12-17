@@ -75,6 +75,13 @@ test('long stderr keeps its first line as well as its tail', async () => {
   assert.ok(result.stderr.length < 9000)
 })
 
+test('a multi-byte character split across output chunks is decoded whole', async () => {
+  // 65535 ASCII bytes put the first byte of the first euro sign at the 64KB chunk boundary.
+  const result = await exec.run('node', ['-e', "process.stdout.write('a'.repeat(65535) + '\\u20ac'.repeat(5))"])
+  assert.equal(result.stdout.includes('\uFFFD'), false)
+  assert.equal(result.stdout.split('\u20ac').length - 1, 5)
+})
+
 test('a timed-out command kills the descendant processes it spawned', async () => {
   if (process.platform === 'win32') return
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'review-loop-process-')))

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseDiff } from './diff'
-import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fileTier, fixPrompt, fixTargets, inlineOk, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewParts, reviewPrompt } from './guide'
+import { addComment, applyReply, askPrompt, coverageGaps, coverageOf, fileTier, fixPrompt, fixTargets, forgetDismissed, inlineOk, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, phaseText, postable, postPreview, rememberDismissed, reviewDraft, reviewParts, reviewPrompt } from './guide'
 import { SCHEMA, type Hunk, type PullRequest, type Review } from './protocol'
 
 const PATCH = `diff --git a/a.ts b/a.ts
@@ -465,6 +465,16 @@ test('dismissed findings are remembered once and shown to later reviews as rejec
   const prompt = reviewPrompt(review(), '', undefined, memory)
   assert.match(prompt, /<dismissed_patterns-[0-9a-f]{16}>[\s\S]*No retry!/)
   assert.match(prompt, /Do not raise the same finding again unless the failure scenario is materially different/)
+})
+
+test('forgetDismissed drops only the dismissal of the same claim', () => {
+  const finding = { id: 'F1', severity: 'warning' as const, title: 'No retry!', detail: 'x', file: 'a.ts', status: 'open' as const }
+  const other = { ...finding, id: 'F2', file: 'b.ts', title: 'Other' }
+  const memory = rememberDismissed(rememberDismissed([], finding, 10), other, 20)
+  // Same claim, different case and punctuation: it is the same claim.
+  const left = forgetDismissed(memory, { ...finding, title: 'no retry' })
+  assert.deepEqual(left.map((m) => m.title), ['Other'])
+  assert.deepEqual(forgetDismissed(left, finding), left)
 })
 
 

@@ -79,6 +79,13 @@ export function rememberDismissed(memory: readonly DismissedPattern[], finding: 
   return [item, ...memory.filter((m) => claim(m.file, m.title) !== key)].slice(0, 50)
 }
 
+/** Drops the dismissal rememberDismissed stored for this finding, so the claim may be raised again. */
+export function forgetDismissed(memory: readonly DismissedPattern[], finding: Finding): DismissedPattern[] {
+  // Stored text is cut the same way rememberDismissed cuts it, or the claims would not match.
+  const key = claim(finding.file.slice(0, 500), finding.title.slice(0, 200))
+  return memory.filter((m) => claim(m.file, m.title) !== key)
+}
+
 const TEST_PATH = /(^|[\\/])(__tests__|__snapshots__|tests?|specs?|e2e|fixtures?|testdata)[\\/]|[._-](test|spec)s?\.[^\\/]+$|_test\.go$|\.snap$/i
 const DOC_PATH = /\.(md|mdx|rst|adoc|txt)$/i
 
