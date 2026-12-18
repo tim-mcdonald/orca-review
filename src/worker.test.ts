@@ -828,6 +828,59 @@ test('runs objective verification and remembers dismissals across manual reviews
 })
 
 
+test('a verification waits for the still-running one of the same workspace', async () => {
+  const dir = repo()
+  const read = (): Review => JSON.parse(readFileSync(join(dir, REVIEW_FILE), 'utf8')) as Review
+  let reviews = 0
+  let verifications = 0
+  let release: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const realRun = exec.run
+  exec.run = async (cmd, args, options) => {
+    if (cmd === 'git') return realRun(cmd, args, options)
+    if (cmd === '/bin/sh' && args[1] === 'npm test') {
+      verifications++
+      // Only the first run blocks: the second must not start while it is still going.
+      if (verifications === 1) await gate
+      return { code: 0, stdout: 'ok', stderr: '' }
+    }
+    if (cmd === 'gh') return NO_PR
+    if (cmd !== 'claude') return NONE
+    const reply = reviews++ === 0 ? { summary: 'Adds b.', groups: [], findings: [] } : { summary: 'Updated.', groups: [], findings: [] }
+    return { code: 0, stdout: JSON.stringify({ type: 'result', result: JSON.stringify(reply) }), stderr: '' }
+  }
+  const host = mockHost({
+    results: {
+      'settings.get': () => ({ settings: { verifyCommand: 'npm test' } }),
+      'workspace.readContext': { workspaceId: 'w1', branch: 'feature', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'w1', kind: 'worktree', name: 'api', path: dir, branch: 'feature', hostId: 'local' }], truncated: false },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  const until = async (ok: () => boolean): Promise<void> => {
+    for (let n = 0; n < 200 && !ok(); n++) await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  try {
+    const worker = await mountWorker(main, { host })
+    await worker.request('review.run', {})
+    await until(() => verifications === 1 && read().state === 'ready')
+    // The first verification is still blocked; a second review starts its own run.
+    writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
+    await worker.request('review.run', {})
+    await until(() => read().round === 2 && read().state === 'ready')
+    assert.deepEqual([verifications, read().verification?.round, read().verification?.status], [1, 2, 'running'])
+    release()
+    await until(() => read().verification?.status === 'passed')
+    assert.deepEqual([verifications, read().verification?.round, read().verification?.status], [2, 2, 'passed'])
+    await worker.deactivate()
+  } finally {
+    release()
+    exec.run = realRun
+  }
+})
+
 test('does not run the verify command for someone else pull request', async () => {
   const dir = repo()
   const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString().trim()

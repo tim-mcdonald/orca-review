@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { credentialPath } from './sensitive'
+import { SECRET_GLOBS, credentialPath } from './sensitive'
 
 test('credential paths cover git config, terraform, kube and cloud files at any depth', () => {
   for (const p of [
@@ -20,9 +20,21 @@ test('credential paths cover git config, terraform, kube and cloud files at any 
     '.pi/agent/auth.json',
     'gcp/service-account-prod.json',
     'certs/server.key',
-    'certs/server.pem'
+    'certs/server.pem',
+    '.htpasswd',
+    'certs/app.jks',
+    'store/app.keystore',
+    'certs/AuthKey.p8',
+    '.vault-token',
+    'deploy/secrets.yml',
+    'secrets.yaml',
+    'config/secrets.json'
   ])
     assert.equal(credentialPath(p), true, p)
+})
+
+test('every secret glob is matched by credentialPath, so the globs and the name regex cannot drift', () => {
+  for (const glob of SECRET_GLOBS) assert.equal(credentialPath(glob.replace(/\*/g, 'x')), true, glob)
 })
 
 test('templates and public certificates stay reviewable', () => {

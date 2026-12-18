@@ -37,12 +37,14 @@ function spawnRun(cmd: string, args: string[], options: RunOptions = {}): Promis
       } else child.kill('SIGKILL')
     }
     const timer = setTimeout(() => stop('timed out'), options.timeoutMs ?? 60_000)
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString()
+    // Decoding per chunk would split a multi-byte character across two pipe reads and corrupt it.
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk
       if (stdout.length > MAX_OUTPUT) stop('printed too much')
     })
-    child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString()
+    child.stderr.on('data', (text: string) => {
       if (!stderrOverflow) {
         stderrFull += text
         if (stderrFull.length > 8000) {
@@ -75,16 +77,22 @@ let loginPath: Promise<string> | undefined
  */
 function terminalPath(): Promise<string> {
   const own = process.env.PATH ?? ''
-  loginPath ??=
-    process.platform === 'win32'
-      ? Promise.resolve(own)
-      : spawnRun(process.env.SHELL || '/bin/sh', ['-ilc', 'printf "<path>%s</path>" "$PATH"'], {
-          timeoutMs: 10_000
-        }).then(
-          // Markers: an interactive shell's startup files may print around the answer.
-          (r) => [/<path>(.*)<\/path>/s.exec(r.stdout)?.[1], own].filter(Boolean).join(':'),
-          () => own
-        )
+  if (process.platform === 'win32') return Promise.resolve(own)
+  // Only a successful probe stays cached: a failed one is retried by the next call.
+  loginPath ??= spawnRun(process.env.SHELL || '/bin/sh', ['-ilc', 'printf "<path>%s</path>" "$PATH"'], {
+    timeoutMs: 10_000
+  }).then(
+    // Markers: an interactive shell's startup files may print around the answer.
+    (r) => {
+      const found = /<path>(.*)<\/path>/s.exec(r.stdout)?.[1]
+      if (!found) loginPath = undefined
+      return [found, own].filter(Boolean).join(':')
+    },
+    () => {
+      loginPath = undefined
+      return own
+    }
+  )
   return loginPath
 }
 
@@ -223,6 +231,17 @@ const asDiff = (change: TrackedChange, skipped: FileDiff['skipped'], unreviewed?
   hunks: [],
   ...(skipped ? { skipped } : {}),
   ...(unreviewed ? { unreviewed } : {})
+})
+
+/** A new file left out of the patch; `why` names the reason only when it is unreviewed. */
+const unreviewedNew = (path: string, why: string, skipped: FileDiff['skipped'] = 'unreviewed'): FileDiff => ({
+  path,
+  status: 'added',
+  adds: 0,
+  dels: 0,
+  hunks: [],
+  skipped,
+  ...(skipped === 'unreviewed' ? { unreviewed: why } : {})
 })
 
 function appendPatch(patch: string, more: string): string {
@@ -462,10 +481,10 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
   // shortcut: the first 200 new files; more than that is not a change a person reviews.
   const untracked = untrackedAll.slice(0, 200)
   for (const path of untrackedAll.slice(200))
-    excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'collection limit' })
+    excluded.push(unreviewedNew(path, 'collection limit'))
   for (const path of untracked) {
     if (credentialPath(path)) {
-      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: CREDENTIAL_REASON })
+      excluded.push(unreviewedNew(path, CREDENTIAL_REASON))
       continue
     }
     const stat = await lstat(join(cwd, path)).catch(() => null)
@@ -473,11 +492,11 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
       const target = await readlink(join(cwd, path)).catch(() => '')
       const synthetic = target && syntheticSymlinkDiff(path, target)
       if (synthetic && patch.length + synthetic.length <= MAX_OUTPUT) patch = appendPatch(patch, synthetic)
-      else excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'unsupported symlink' })
+      else excluded.push(unreviewedNew(path, 'unsupported symlink'))
       continue
     }
     if (!stat?.isFile()) {
-      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'not a regular file' })
+      excluded.push(unreviewedNew(path, 'not a regular file'))
       continue
     }
     // --no-index exits 1 when the files differ, which they always do here.
@@ -486,15 +505,7 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
       .catch((e: unknown) => e as Error)
     if (r instanceof Error || r.code > 1 || !r.stdout) {
       const why = r instanceof Error ? r.message : firstLine(r.stderr)
-      excluded.push({
-        path,
-        status: 'added',
-        adds: 0,
-        dels: 0,
-        hunks: [],
-        skipped: /printed too much/.test(why) ? 'large' : 'unreviewed',
-        ...(/printed too much/.test(why) ? {} : { unreviewed: 'diff failed' })
-      })
+      excluded.push(/printed too much/.test(why) ? unreviewedNew(path, '', 'large') : unreviewedNew(path, 'diff failed'))
       continue
     }
     let out = r.stdout
@@ -509,18 +520,17 @@ export async function collectDiff(cwd: string, baseSetting: string, prefer?: str
         if (!(r2 instanceof Error) && r2.code <= 1 && r2.stdout && !r2.stdout.includes('\0')) out = r2.stdout
         else if (r2 instanceof Error && r2.message.includes('printed too much')) {
           const scan = await fileNulScan(join(cwd, path))
-          if (scan === 'text') excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'large' })
-          else if (scan === 'unknown')
-            excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'binary probe failed' })
+          if (scan === 'text') excluded.push(unreviewedNew(path, '', 'large'))
+          else if (scan === 'unknown') excluded.push(unreviewedNew(path, 'binary probe failed'))
           if (scan !== 'nul') continue
         } else if (r2 instanceof Error || r2.code > 1 || !r2.stdout) {
-          excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'diff probe failed' })
+          excluded.push(unreviewedNew(path, 'diff probe failed'))
           continue
         }
       }
     }
     if (patch.length + out.length > MAX_OUTPUT) {
-      excluded.push({ path, status: 'added', adds: 0, dels: 0, hunks: [], skipped: 'unreviewed', unreviewed: 'diff output budget' })
+      excluded.push(unreviewedNew(path, 'diff output budget'))
       continue
     }
     patch = appendPatch(patch, out)

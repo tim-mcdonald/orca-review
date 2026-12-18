@@ -11,7 +11,7 @@ import { baseFile, collectDiff, commonGitDir, exec, headOf, hideReviewDir } from
 import { hasAgentLaunchCatalog, launchAgentWithPreferences, readAgentCatalog, readAgentModels } from './agent-launch'
 import { askReviewer, withReviewerMirror } from './reviewer'
 import { askOrcaTerminalReviewer, closeInFlightTerminalReviewers, closeRecordedTerminalReviewers, terminalReviewerAgent } from './terminal-reviewer'
-import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewParts, reviewPrompt, type DismissedPattern } from './guide'
+import { addComment, applyReply, askPrompt, counts, coverageGaps, coverageOf, fixPrompt, fixTargets, forgetDismissed, MAX_REVIEW_CALLS, mergeReplies, mergeThreads, overviewPrompt, phaseOf, postable, prNoun, prRef, rememberDismissed, reviewDraft, reviewParts, reviewPrompt, type DismissedPattern } from './guide'
 import { branchHasNoPr, loadPr, openAt, postReview } from './pr'
 import { rejectWorkspaceLinks } from './workspace-paths'
 import { REVIEW_DIR, REVIEW_FILE, SCHEMA, type PanelState, type Review, type VerificationRun } from './protocol'
@@ -75,6 +75,8 @@ const rememberAgentReport = (key: string, state: 'working' | 'blocked' | 'waitin
   // Terminal ids are unique, so this is only a bound for events that never belong to a review fix.
   if (latestAgentReports.size > 200) latestAgentReports.delete(latestAgentReports.keys().next().value as string)
 }
+/** Terminals of fixing agents: the only ones whose status reports the worker acts on. */
+const fixTerminals = new Set<string>()
 /** One pull/merge-request submission at a time in a workspace: posting is slow and not atomic. */
 const submitting = new Set<string>()
 /** The orca this worker was activated with: deactivate has no argument of its own. */
@@ -101,7 +103,8 @@ async function readSettings(orca: OrcaWorkerApi) {
     fixEffort: text('fixEffort'),
     baseBranch: text('baseBranch'),
     extraInstructions: text('extraInstructions'),
-    fixRounds: typeof all.fixRounds === 'number' ? all.fixRounds : 1,
+    // NaN would survive Math.max, so it is checked first; the cap keeps a typo from starting many agents.
+    fixRounds: typeof all.fixRounds === 'number' && !Number.isNaN(all.fixRounds) ? Math.min(5, Math.max(1, Math.floor(all.fixRounds))) : 1,
     verifyCommand: text('verifyCommand')
   }
 }
@@ -501,7 +504,10 @@ async function start(orca: OrcaWorkerApi, ws: Workspace, fixRound: number): Prom
     return { started, carried, converged: false }
   })
   if (started.verification) {
-    const verification = runVerification(orca, ws, started.verification).catch((e: unknown) =>
+    const run = started.verification
+    // A run still going in this workspace finishes first: two runs must not race to write the result.
+    const before = verifying.get(ws.id)
+    const verification = (before ? before.then(() => runVerification(orca, ws, run)) : runVerification(orca, ws, run)).catch((e: unknown) =>
       orca.log(`verification in ${ws.name}: ${message(e)}`)
     )
     verifying.set(ws.id, verification)
@@ -735,6 +741,7 @@ async function launchFix(
         fix: { terminalId, ids: [...fixing], round, working: false, startedAt: Date.now() }
       })
     })
+    fixTerminals.add(terminalId)
   } catch (e) {
     // The agent is running but not tracked: close it rather than leave an untracked agent editing the workspace.
     await orca.host.call('terminal.close', { terminalId }).catch((err: unknown) => orca.log(`close untracked fixing terminal: ${message(err)}`))
@@ -775,7 +782,11 @@ async function recheck(orca: OrcaWorkerApi, ws: Workspace, terminalId: string): 
   const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id })
   const agent = agents.find((a) => a.terminalId === terminalId)
   // A closed terminal is as done as an idle one.
-  if (fix?.terminalId === terminalId && (!agent || agent.state === 'done')) await run(orca, ws, fix.round)
+  if (fix?.terminalId === terminalId && (!agent || agent.state === 'done')) {
+    // The re-check takes over the fix: its later status reports need no more handling here.
+    fixTerminals.delete(terminalId)
+    await run(orca, ws, fix.round)
+  }
 }
 
 
@@ -784,6 +795,7 @@ async function recheck(orca: OrcaWorkerApi, ws: Workspace, terminalId: string): 
 async function recoverFix(orca: OrcaWorkerApi, ws: Workspace, review: Review): Promise<void> {
   const fix = review.fix
   if (!fix) return
+  fixTerminals.add(fix.terminalId)
   if (fix.working) {
     settle(orca, ws, fix.terminalId)
     return
@@ -881,6 +893,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     clearTimeout(settling.get(ws.id))
     settling.delete(ws.id)
     latestAgentReports.delete(agentReportKey(ws.id, fix.terminalId))
+    fixTerminals.delete(fix.terminalId)
     await serialized(ws, async () => {
       const now = await load(orca, ws)
       if (!now?.fix || now.fix.terminalId !== fix.terminalId) return
@@ -910,11 +923,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (status !== 'open' && status !== 'dismissed') throw new Error('Unknown status')
     const { ws, review } = await reviewOf(orca, workspaceId)
     const finding = review.findings.find((f) => f.id === id)
-    if (status === 'dismissed' && finding && !finding.source) {
+    // A fixing finding keeps its status (the save below refuses to change it), so its memory must not change either.
+    if (finding && !finding.source && finding.status !== 'fixing') {
       const key = await memoryKey(ws)
       await chained(memoryMutating, key, async () => {
-        const memory = rememberDismissed(await loadMemory(orca, ws, key), finding)
-        await saveMemory(orca, ws, memory, key)
+        const stored = await loadMemory(orca, ws, key)
+        await saveMemory(orca, ws, status === 'dismissed' ? rememberDismissed(stored, finding) : forgetDismissed(stored, finding), key)
       }).catch((e: unknown) => orca.log(`review memory: ${message(e)}`))
     }
     await serialized(ws, async () => {
@@ -1063,6 +1077,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!e.terminalId || !e.workspaceListId) return
     const key = agentReportKey(e.workspaceListId, e.terminalId)
     rememberAgentReport(key, e.state)
+    // Reviewer and other agents report too: only a fixing agent's status is worth a review file read.
+    if (!fixTerminals.has(e.terminalId)) return
     const ws = await workspaceOf(orca, e.workspaceListId).catch(() => null)
     const review = ws && (await load(orca, ws).catch(() => null))
     if (!ws || !review?.fix || review.fix.terminalId !== e.terminalId) return
@@ -1133,5 +1149,6 @@ export async function deactivate(): Promise<void> {
   stopping = true
   for (const timer of settling.values()) clearTimeout(timer)
   settling.clear()
+  fixTerminals.clear()
   await closeInFlightTerminalReviewers(workerApi)
 }
